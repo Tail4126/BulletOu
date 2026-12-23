@@ -98,6 +98,15 @@ struct BnConfig {
 
 struct BulletOuCudaCppContext {
     BnConfig bn[3];
+    // Extra 0/1 L1 inputs for `_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` arches
+    // (SFNN_L1X_WORDS ints per sample). Set only during a forward call.
+    const int* l1x_bits = nullptr;
+    const float* l1x_w = nullptr;
+    size_t l1x_dims = 0;
+    int l1x_fake_quant = 0;
+    // `_l1neg`: SFNN L2 input is [square | linear | negative linear] (3 * H1)
+    // instead of [square | linear]. Set from the shape before every SFNN call.
+    int sfnn_l1_neg = 0;
     FtSaturationConfig ft_guard;
     float* norm_loss_scratch = nullptr;
     float* bn_qat_partials = nullptr; // double partial sums, allocated in float-sized units
@@ -1176,6 +1185,16 @@ bool sfnn_is_common_shard_l1_shape(size_t l1_common_size, size_t l1_shard_size) 
 
 __host__ __device__ inline size_t sfnn_l1_out_for_shape(size_t l1_hidden, int l1_skip) {
     return l1_hidden + (l1_skip != 0 ? 1 : 0);
+}
+
+// L2 input width: [square | linear] = 2 * H1, or with `_l1neg` [square | linear | negative linear] = 3 * H1.
+__host__ __device__ inline size_t sfnn_l2_in_for_shape(size_t l1_hidden, int l1_neg) {
+    return l1_hidden * (l1_neg != 0 ? 3 : 2);
+}
+
+// `_l1neg` flag of a (possibly null) context; null contexts are rejected later by the caller's checks.
+inline int sfnn_ctx_l1_neg(const BulletOuCudaCppContext* ctx) {
+    return ctx != nullptr ? ctx->sfnn_l1_neg : 0;
 }
 
 size_t sfnn_l1w_len_for_shape(
@@ -2458,9 +2477,9 @@ __global__ void sfnn_common_shard_l1_kernel(
     output[tid] = sum;
 }
 
-__global__ void sfnn_l2_input_kernel(const float* l1, float* output, size_t batch, size_t l1_hidden, int l1_skip) {
+__global__ void sfnn_l2_input_kernel(const float* l1, float* output, size_t batch, size_t l1_hidden, int l1_skip, int l1_neg) {
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t l2_input_dim = l1_hidden * 2;
+    size_t l2_input_dim = sfnn_l2_in_for_shape(l1_hidden, l1_neg);
     size_t total = batch * l2_input_dim;
     if (tid >= total) {
         return;
@@ -2474,8 +2493,11 @@ __global__ void sfnn_l2_input_kernel(const float* l1, float* output, size_t batc
     if (col < l1_hidden) {
         float abs_value = fabsf(value);
         output[tid] = crelu(abs_value * abs_value * SFNN_PAIRWISE_SCALE);
-    } else {
+    } else if (col < 2 * l1_hidden) {
         output[tid] = crelu(value);
+    } else {
+        // `_l1neg`: negative-side clipped ReLU.
+        output[tid] = crelu(-value);
     }
 }
 
@@ -2694,7 +2716,7 @@ __global__ void sfnn_stacked_l3_output_kernel(
 __global__ void sfnn_validation_stats_kernel(
     const float* stm, const float* nstm, const float* l2_input,
     const float* l2, const float* output, float* partials,
-    size_t batch, size_t ft, size_t hidden, size_t l2_size) {
+    size_t batch, size_t ft, size_t hidden, size_t l2_size, size_t l2_in) {
     const int metric = blockIdx.y;
     const size_t n = metric == 0 ? batch * ft :
         (metric == 1 || metric == 2) ? batch * hidden :
@@ -2704,7 +2726,8 @@ __global__ void sfnn_validation_stats_kernel(
         if (metric == 0) sum += float(stm[i] >= 1.0f) + float(nstm[i] >= 1.0f);
         else if (metric == 1 || metric == 2) {
             // Square branch first, normal branch second. Skip is excluded.
-            size_t j = (i / hidden) * (2 * hidden) + i % hidden + (metric == 1 ? hidden : 0);
+            // `_l1neg` rows are wider (l2_in = 3 * hidden); the negative branch is not counted here.
+            size_t j = (i / hidden) * l2_in + i % hidden + (metric == 1 ? hidden : 0);
             sum += float(l2_input[j] >= 1.0f);
         } else if (metric == 3) sum += float(l2[i] >= 1.0f);
         else sum += output[i] * output[i];
@@ -2734,7 +2757,7 @@ __global__ void sfnn_unit_ft_stats_kernel(const float* stm, const float* nstm,
 
 __global__ void sfnn_unit_dense_stats_kernel(const float* input, const float* l2,
     const int* buckets, int* counts, size_t batch, size_t ft, size_t hidden,
-    size_t width, size_t stacks) {
+    size_t width, size_t stacks, size_t l2_in) {
     size_t p = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (p >= batch) return;
     int b = buckets[p];
@@ -2742,8 +2765,8 @@ __global__ void sfnn_unit_dense_stats_kernel(const float* input, const float* l2
     int* row = counts + ft + size_t(b) * (1 + 2 * hidden + width);
     atomicAdd(row, 1);
     for (size_t u = 0; u < hidden; ++u) {
-        if (input[p * 2 * hidden + hidden + u] >= 1.0f) atomicAdd(row + 1 + u, 1);
-        if (input[p * 2 * hidden + u] >= 1.0f) atomicAdd(row + 1 + hidden + u, 1);
+        if (input[p * l2_in + hidden + u] >= 1.0f) atomicAdd(row + 1 + u, 1);
+        if (input[p * l2_in + u] >= 1.0f) atomicAdd(row + 1 + hidden + u, 1);
     }
     for (size_t u = 0; u < width; ++u)
         if (l2[p * width + u] >= 1.0f) atomicAdd(row + 1 + 2 * hidden + u, 1);
@@ -3750,7 +3773,7 @@ __global__ void sfnn_l2_input_backward_kernel(
     float* l1_gradients,
     size_t batch,
     size_t l1_hidden,
-    int l1_skip, const int* buckets = nullptr, const int* qat_raw = nullptr,
+    int l1_skip, int l1_neg, const int* buckets = nullptr, const int* qat_raw = nullptr,
     const float* qat_master_bias = nullptr, const int* qat_integer_bias = nullptr, size_t stacks = 0) {
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t l1_out = sfnn_l1_out_for_shape(l1_hidden, l1_skip);
@@ -3765,10 +3788,11 @@ __global__ void sfnn_l2_input_backward_kernel(
         return;
     }
 
-    size_t l2_input_dim = l1_hidden * 2;
+    size_t l2_input_dim = sfnn_l2_in_for_shape(l1_hidden, l1_neg);
     size_t l2_base = sample * l2_input_dim;
     size_t square_idx = l2_base + col;
     size_t linear_idx = l2_base + l1_hidden + col;
+    size_t negative_idx = l2_base + 2 * l1_hidden + col;  // `_l1neg` only
     float value = l1[tid];
     // The activation buffers may be rounded to the integer lattice by dense
     // QAT.  Rounding is an identity STE: the clamp derivative must therefore
@@ -3795,12 +3819,18 @@ __global__ void sfnn_l2_input_backward_kernel(
     const float continuous_square = fabsf(ste_value) * fabsf(ste_value) * SFNN_PAIRWISE_SCALE;
     bool square_active=continuous_square > 0.0f && continuous_square < 1.0f;
     bool linear_active=ste_value > 0.0f && ste_value < 1.0f;
+    // `_l1neg`: clamp(-x, 0, 1) is active on (-1, 0).
+    bool negative_active=l1_neg && ste_value < 0.0f && ste_value > -1.0f;
     if (qat_raw && qat_master_bias && qat_integer_bias) {
         const int raw=qat_raw[tid];
         // Avoid FP32 rounding at the two linear boundaries. The square
         // boundary is +/-8159.937..., so only +/-8160 needs FP64 here.
         if (raw==0) linear_active=bias_fraction>0.0f;
         else if(raw==8128) linear_active=bias_fraction<0.0f;
+        if (l1_neg) {
+            if (raw==0) negative_active=bias_fraction<0.0f;
+            else if(raw==-8128) negative_active=bias_fraction>0.0f;
+        }
         if(raw==8160 || raw==-8160) {
             const double x=static_cast<double>(raw)+static_cast<double>(bias_fraction);
             square_active=x*x*127.0 < 128.0*8128.0*8128.0;
@@ -3809,7 +3839,8 @@ __global__ void sfnn_l2_input_backward_kernel(
     const float square_grad = square_active ? l2_input_gradients[square_idx] *
         (2.0f * ste_value * SFNN_PAIRWISE_SCALE) : 0.0f;
     const float linear_grad = linear_active ? l2_input_gradients[linear_idx] : 0.0f;
-    l1_gradients[tid] += square_grad + linear_grad;
+    const float negative_grad = negative_active ? -l2_input_gradients[negative_idx] : 0.0f;
+    l1_gradients[tid] += square_grad + linear_grad + negative_grad;
 }
 
 __global__ void sfnn_stacked_affine_backward_kernel(
@@ -6323,15 +6354,21 @@ extern "C" int bulletou_test_qat_packed_l1(BulletOuCudaCppContext* ctx, BulletOu
     return result;
 }
 
-__global__ void dense_qat_l1_activations_kernel(const int* raw,float* output,size_t batch,size_t hidden,int skip) {
+__global__ void dense_qat_l1_activations_kernel(const int* raw,float* output,size_t batch,size_t hidden,int skip,int neg) {
     const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if(i>=batch*hidden)return;
     const size_t row=i/hidden, col=i%hidden, l1out=hidden+static_cast<size_t>(skip);
+    const size_t l2in=sfnn_l2_in_for_shape(hidden,neg);
     const long long x=raw[row*l1out+col];
     const int sq=static_cast<int>(min(127LL,(x*x)>>19));
     const int linear=max(0,min(127,static_cast<int>(x>>6)));
-    output[row*hidden*2+col]=static_cast<float>(sq)/127.0f;
-    output[row*hidden*2+hidden+col]=static_cast<float>(linear)/127.0f;
+    output[row*l2in+col]=static_cast<float>(sq)/127.0f;
+    output[row*l2in+hidden+col]=static_cast<float>(linear)/127.0f;
+    if(neg) {
+        // `_l1neg`: same as the engine's clamp((-x) >> 6, 0, 127).
+        const int negative=static_cast<int>(max(0LL,min(127LL,(-x)>>6)));
+        output[row*l2in+2*hidden+col]=static_cast<float>(negative)/127.0f;
+    }
 }
 
 __global__ void dense_qat_l2_kernel(const float* input,const float* weights,const float* master_bias,
@@ -6453,6 +6490,119 @@ extern "C" int bulletou_test_dense_qat_exact_ft(BulletOuCudaCppContext* ctx,
     return check_kernel_launch("test exact FT");
 }
 
+// ---- Extra 0/1 L1 inputs for `_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` / `_l1pawnfile` / `_l1pawnrank` arches ----
+// Adds w[stack][bit][o] of every set bit to the L1 output z[o]. This equals `dims` extra
+// 0/1 inputs of fc_0. Weight layout: [stack][bit][l1_out] (dims <= 512).
+// bits: SFNN_L1X_WORDS ints per sample; bit i is bit (i % 32) of word (i / 32).
+constexpr size_t SFNN_L1X_MAX_DIMS = 512;  // same as SFNN_L1X_MAX_DIMS in the Rust crates
+constexpr size_t SFNN_L1X_WORDS = SFNN_L1X_MAX_DIMS / 32;
+
+// 64-bit word `word` (bits 64*word .. 64*word+63) of the sample's bit mask.
+__device__ __forceinline__ unsigned long long sfnn_l1x_load_bits(const int* bits, size_t sample, size_t word) {
+    const int* p = bits + SFNN_L1X_WORDS * sample + 2 * word;
+    const unsigned long long lo = static_cast<unsigned int>(p[0]);
+    const unsigned long long hi = static_cast<unsigned int>(p[1]);
+    return lo | (hi << 32);
+}
+
+__device__ __forceinline__ int sfnn_l1x_quantize_i8(float w) {
+    // Same as the exporter (sfnn_quantise_i8): ties round away from zero.
+    const float q = roundf(w * 64.0f);
+    return static_cast<int>(fminf(127.0f, fmaxf(-128.0f, q)));
+}
+
+// mode 0: FP32. mode 1: L1 QAT (weights on the 1/64 grid). mode 2: dense QAT (also updates the integer raw).
+__global__ void sfnn_l1x_l1_add_kernel(const int* bits, const int* buckets, const float* w,
+    float* l1, int* raw, size_t batch, size_t l1_out, size_t stacks, size_t dims, int mode) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= batch * l1_out) return;
+    const size_t sample = i / l1_out, o = i % l1_out;
+    const int bucket = buckets[sample];
+    if (bucket < 0 || static_cast<size_t>(bucket) >= stacks) return;
+    const float* ws = w + static_cast<size_t>(bucket) * dims * l1_out + o;
+    const size_t words = (dims + 63) / 64;
+    long long add_q = 0;
+    float add = 0.0f;
+    for (size_t word = 0; word < words; ++word) {
+        unsigned long long b = sfnn_l1x_load_bits(bits, sample, word);
+        while (b) {
+            const size_t k = word * 64 + static_cast<size_t>(__ffsll(static_cast<long long>(b)) - 1);
+            b &= b - 1ull;
+            if (mode == 2) add_q += 127LL * sfnn_l1x_quantize_i8(ws[k * l1_out]);
+            else if (mode == 1) add += static_cast<float>(sfnn_l1x_quantize_i8(ws[k * l1_out])) / 64.0f;
+            else add += ws[k * l1_out];
+        }
+    }
+    if (mode == 2) {
+        if (add_q == 0) return;
+        const int v = static_cast<int>(static_cast<long long>(raw[i]) + add_q);
+        raw[i] = v;
+        l1[i] = static_cast<float>(static_cast<double>(v) / 8128.0);
+    } else if (add != 0.0f) {
+        l1[i] += add;
+    }
+}
+
+// dL/dw[stack][bit][o] += dL/dz[sample][o] (only samples whose bit is set).
+__global__ void sfnn_l1x_l1_backward_kernel(const int* bits, const int* buckets, const float* l1_grad,
+    float* w_grad, size_t batch, size_t l1_out, size_t stacks, size_t dims) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= batch * l1_out) return;
+    const size_t sample = i / l1_out, o = i % l1_out;
+    const float g = l1_grad[i];
+    if (g == 0.0f) return;
+    const int bucket = buckets[sample];
+    if (bucket < 0 || static_cast<size_t>(bucket) >= stacks) return;
+    float* gs = w_grad + static_cast<size_t>(bucket) * dims * l1_out + o;
+    const size_t words = (dims + 63) / 64;
+    for (size_t word = 0; word < words; ++word) {
+        unsigned long long b = sfnn_l1x_load_bits(bits, sample, word);
+        while (b) {
+            const size_t k = word * 64 + static_cast<size_t>(__ffsll(static_cast<long long>(b)) - 1);
+            b &= b - 1ull;
+            atomicAdd(gs + k * l1_out, g);
+        }
+    }
+}
+
+static int sfnn_l1x_apply(BulletOuCudaCppContext* ctx, const int* buckets, float* l1,
+    size_t batch, size_t l1_out, size_t stacks) {
+    if (ctx->l1x_bits == nullptr) return 0;
+    const int mode = ctx->dense_qat ? 2 : (ctx->l1x_fake_quant ? 1 : 0);
+    if (mode == 2 && ctx->dense_qat_l1_raw == nullptr) return fail_message("l1x: dense QAT raw buffer missing");
+    int blocks = 0;
+    if (block_count_1d(batch * l1_out, 256, &blocks, "sfnn l1x L1") != 0) return -1;
+    sfnn_l1x_l1_add_kernel<<<blocks, 256, 0, ctx->stream>>>(ctx->l1x_bits, buckets, ctx->l1x_w, l1,
+        mode == 2 ? ctx->dense_qat_l1_raw : nullptr, batch, l1_out, stacks, ctx->l1x_dims, mode);
+    return check_kernel_launch("sfnn l1x L1");
+}
+
+int sfnn_l1x_backward_device_impl(
+    BulletOuCudaCppContext* ctx,
+    const BulletOuCudaCppI32Buffer* bits,
+    const BulletOuCudaCppI32Buffer* buckets,
+    const BulletOuCudaCppF32Buffer* l1_gradients,
+    BulletOuCudaCppF32Buffer* w_gradients,
+    size_t batch,
+    size_t l1_out,
+    size_t stacks,
+    size_t dims) {
+    if (!ctx) return fail_message("null CUDA context");
+    if (dims == 0 || dims > SFNN_L1X_MAX_DIMS) return fail_message("sfnn l1x: dims must be 1..512");
+    if (validate_i32_buffer(ctx, const_cast<BulletOuCudaCppI32Buffer*>(bits), SFNN_L1X_WORDS * batch, "sfnn l1x bits") != 0 ||
+        validate_i32_buffer(ctx, const_cast<BulletOuCudaCppI32Buffer*>(buckets), batch, "sfnn l1x buckets") != 0 ||
+        validate_buffer(ctx, const_cast<BulletOuCudaCppF32Buffer*>(l1_gradients), batch * l1_out, "sfnn l1x l1 gradients") != 0 ||
+        validate_buffer(ctx, w_gradients, stacks * dims * l1_out, "sfnn l1x weight gradients") != 0) {
+        return -1;
+    }
+    if (set_context_device(ctx) != 0) return -1;
+    int blocks = 0;
+    if (block_count_1d(batch * l1_out, 256, &blocks, "sfnn l1x backward") != 0) return -1;
+    sfnn_l1x_l1_backward_kernel<<<blocks, 256, 0, ctx->stream>>>(bits->ptr, buckets->ptr, l1_gradients->ptr,
+        w_gradients->ptr, batch, l1_out, stacks, dims);
+    return check_kernel_launch("sfnn l1x backward");
+}
+
 int launch_sfnn_forward_kernels(
     BulletOuCudaCppContext* ctx,
     size_t input_size,
@@ -6547,7 +6697,7 @@ int launch_sfnn_forward_kernels(
     int blocks = 0;
     const size_t pairwise = ft_size / 2;
     const size_t l1_out = sfnn_l1_out_for_shape(l1_hidden, l1_skip);
-    const size_t l2_in = l1_hidden * 2;
+    const size_t l2_in = sfnn_l2_in_for_shape(l1_hidden, sfnn_ctx_l1_neg(ctx));
     const bool common_shard_l1 = sfnn_is_common_shard_l1_shape(l1_common_size, l1_shard_size);
     const bool grouped_l1 = !common_shard_l1 && sfnn_is_grouped_l1_shape(l1_group_count);
 
@@ -6757,8 +6907,9 @@ int launch_sfnn_forward_kernels(
         else dense_qat_l1_warp_kernel<<<blocks,256,0,ctx->stream>>>(combined,l1w,ctx->dense_qat_l1_bias,buckets,
             l1,ctx->dense_qat_l1_raw,batch,ft_size,l1_out,num_stacks,l1_group_count,l1_common_size,l1_shard_size);
         if(check_kernel_launch("dense QAT L1"))return -1;
+        if(sfnn_l1x_apply(ctx,buckets,l1,batch,l1_out,num_stacks))return -1;
         if(block_count_1d(batch*l1_hidden,threads,&blocks,"dense QAT L1 activation"))return -1;
-        dense_qat_l1_activations_kernel<<<blocks,threads,0,ctx->stream>>>(ctx->dense_qat_l1_raw,l2_input,batch,l1_hidden,l1_skip);
+        dense_qat_l1_activations_kernel<<<blocks,threads,0,ctx->stream>>>(ctx->dense_qat_l1_raw,l2_input,batch,l1_hidden,l1_skip,ctx->sfnn_l1_neg);
         if(check_kernel_launch("dense QAT L1 activation"))return -1;
         if(block_count_1d(batch*l2_size,threads,&blocks,"dense QAT L2"))return -1;
         dense_qat_l2_kernel<<<blocks,threads,0,ctx->stream>>>(l2_input,l2w,ctx->dense_qat_l2_bias,buckets,l2,
@@ -6881,12 +7032,14 @@ int launch_sfnn_forward_kernels(
         }
     }
 
-    const bool fuse_bn_branches=ctx->bn[1].params && ctx->bn[1].training && !bn_use_reference();
+    if (sfnn_l1x_apply(ctx, buckets, l1, batch, l1_out, num_stacks) != 0) return -1;
+    // `_l1neg` uses the plain L2 input kernel after BN (the fused BN kernel writes two branches only).
+    const bool fuse_bn_branches=ctx->bn[1].params && ctx->bn[1].training && !bn_use_reference() && !ctx->sfnn_l1_neg;
     if(bn_forward_bound(ctx,1,l1,nullptr,buckets,batch,l1_out,nullptr,0,fuse_bn_branches?l2_input:nullptr)) return -1;
     if (block_count_1d(batch * l2_in, threads, &blocks, "sfnn_l2_input_kernel") != 0) {
         return -1;
     }
-    if(!fuse_bn_branches)sfnn_l2_input_kernel<<<blocks, threads, 0, ctx->stream>>>(l1, l2_input, batch, l1_hidden, l1_skip);
+    if(!fuse_bn_branches)sfnn_l2_input_kernel<<<blocks, threads, 0, ctx->stream>>>(l1, l2_input, batch, l1_hidden, l1_skip, ctx->sfnn_l1_neg);
     if (check_kernel_launch("sfnn_l2_input_kernel launch") != 0) {
         return -1;
     }
@@ -7033,7 +7186,7 @@ int launch_zero_sfnn_backward_parameter_gradients(
     float* l3axb_gradients,
     int zero_l0w_gradients) {
     const size_t l1_out = sfnn_l1_out_for_shape(l1_hidden, l1_skip);
-    const size_t l2_in = l1_hidden * 2;
+    const size_t l2_in = sfnn_l2_in_for_shape(l1_hidden, sfnn_ctx_l1_neg(ctx));
     const size_t axis_count = sfnn_factorizer_axis_count(
         num_stacks,
         factorizer_king_axis_dim,
@@ -8251,7 +8404,7 @@ int launch_sfnn_backward_kernels(
     }
 
     const size_t l1_out = sfnn_l1_out_for_shape(l1_hidden, l1_skip);
-    const size_t l2_in = l1_hidden * 2;
+    const size_t l2_in = sfnn_l2_in_for_shape(l1_hidden, sfnn_ctx_l1_neg(ctx));
     const bool common_shard_l1 = sfnn_is_common_shard_l1_shape(l1_common_size, l1_shard_size);
     const bool grouped_l1 = !common_shard_l1 && sfnn_is_grouped_l1_shape(l1_group_count);
     const bool dense_param_reduce_accum_path = num_stacks <= SFNN_DENSE_REDUCE_ACCUM_MAX_STACKS;
@@ -8520,7 +8673,7 @@ int launch_sfnn_backward_kernels(
         return -1;
     }
     sfnn_l2_input_backward_kernel<<<blocks, threads, 0, ctx->stream>>>(
-        l1, l2_input, l2_input_gradients, l1_gradients, batch, l1_hidden, l1_skip,
+        l1, l2_input, l2_input_gradients, l1_gradients, batch, l1_hidden, l1_skip, ctx->sfnn_l1_neg,
         buckets, ctx->dense_qat ? ctx->dense_qat_l1_raw : nullptr,
         ctx->dense_qat ? ctx->dense_qat_l1_master_bias : nullptr,
         ctx->dense_qat ? ctx->dense_qat_l1_bias : nullptr, num_stacks);
@@ -9348,6 +9501,20 @@ int launch_nnue_backward_kernels(
 
 } // namespace
 
+// `_l1decl` / `_l1kingpos`: accumulates the L1 weight gradients of the extra inputs (impl is in the namespace).
+extern "C" int bulletou_cuda_cpp_sfnn_l1x_backward_device(
+    BulletOuCudaCppContext* ctx,
+    const BulletOuCudaCppI32Buffer* bits,
+    const BulletOuCudaCppI32Buffer* buckets,
+    const BulletOuCudaCppF32Buffer* l1_gradients,
+    BulletOuCudaCppF32Buffer* w_gradients,
+    size_t batch,
+    size_t l1_out,
+    size_t stacks,
+    size_t dims) {
+    return sfnn_l1x_backward_device_impl(ctx, bits, buckets, l1_gradients, w_gradients, batch, l1_out, stacks, dims);
+}
+
 #include "bn_qat.cuh"
 
 template<int KIND> __global__ void layer_qat_vector_kernel(const float* src,float* dst,size_t n) {
@@ -9483,10 +9650,10 @@ extern "C" int bulletou_dense_qat_l1_backward_reference(
     BulletOuCudaCppF32Buffer* l2_input, BulletOuCudaCppF32Buffer* l2_input_gradients,
     BulletOuCudaCppF32Buffer* l1_gradients, size_t batch, size_t hidden, int skip) {
     if (!ctx || !batch || !hidden || (skip!=0 && skip!=1) ||
-        hidden>(SIZE_MAX-1)/2 || batch>SIZE_MAX/(hidden*2) || batch>SIZE_MAX/(hidden+static_cast<size_t>(skip)))
+        hidden>(SIZE_MAX-1)/3 || batch>SIZE_MAX/(hidden*3) || batch>SIZE_MAX/(hidden+static_cast<size_t>(skip)))
         return fail_message("invalid dense QAT L1 backward dimensions");
     const size_t l1_count=batch*(hidden+static_cast<size_t>(skip));
-    const size_t l2_count=batch*hidden*2;
+    const size_t l2_count=batch*sfnn_l2_in_for_shape(hidden,ctx->sfnn_l1_neg);
     if (validate_buffer(ctx,l1,l1_count,"dense QAT L1 values") ||
         validate_buffer(ctx,l2_input,l2_count,"dense QAT L2 inputs") ||
         validate_buffer(ctx,l2_input_gradients,l2_count,"dense QAT L2 gradients") ||
@@ -9494,7 +9661,7 @@ extern "C" int bulletou_dense_qat_l1_backward_reference(
     int blocks=0;
     if (block_count_1d(l1_count,256,&blocks,"dense QAT L1 backward") != 0) return -1;
     sfnn_l2_input_backward_kernel<<<blocks,256,0,ctx->stream>>>(
-        l1->ptr,l2_input->ptr,l2_input_gradients->ptr,l1_gradients->ptr,batch,hidden,skip);
+        l1->ptr,l2_input->ptr,l2_input_gradients->ptr,l1_gradients->ptr,batch,hidden,skip,ctx->sfnn_l1_neg);
     return check_kernel_launch("dense QAT L1 backward");
 }
 extern "C" int bulletou_layer_qat(BulletOuCudaCppContext* ctx,
@@ -9694,6 +9861,12 @@ extern "C" int bulletou_cuda_cpp_context_take_ft_half_grad_clipped(BulletOuCudaC
     const int result = bulletou_cuda_cpp_context_take_ft_half_grad_counts(ctx, counts);
     if (!result) *out = counts[0];
     return result;
+}
+
+extern "C" int bulletou_cuda_cpp_context_set_sfnn_l1_neg(BulletOuCudaCppContext* ctx, int enabled) {
+    if (ctx == nullptr) return fail_message("null CUDA context");
+    ctx->sfnn_l1_neg = enabled != 0;
+    return 0;
 }
 
 extern "C" int bulletou_cuda_cpp_context_set_sfnn_ft_fp16(BulletOuCudaCppContext* ctx, int enabled) {
@@ -11181,7 +11354,7 @@ extern "C" int bulletou_cuda_cpp_sfnn_build_quantized_proxy_device(
     }
 
     const size_t l1_out = sfnn_l1_out_for_shape(l1_hidden, l1_skip);
-    const size_t l2_in = l1_hidden * 2;
+    const size_t l2_in = sfnn_l2_in_for_shape(l1_hidden, sfnn_ctx_l1_neg(ctx));
     const size_t axis_count = sfnn_factorizer_axis_count(
         num_stacks,
         factorizer_king_axis_dim,
@@ -11550,9 +11723,35 @@ extern "C" int bulletou_cuda_cpp_sfnn_forward_device(
     BulletOuCudaCppF32Buffer* output,
     BulletOuCudaCppF32Buffer* qat_l1w,
     BulletOuCudaCppF32Buffer* qat_l1b,
-    int refresh_qat_l1) {
+    int refresh_qat_l1,
+    const BulletOuCudaCppI32Buffer* l1x_bits,
+    const BulletOuCudaCppF32Buffer* l1x_w,
+    size_t l1x_dims) {
     const size_t l1_out = sfnn_l1_out_for_shape(l1_hidden, l1_skip);
-    const size_t l2_in = l1_hidden * 2;
+    const size_t l2_in = sfnn_l2_in_for_shape(l1_hidden, sfnn_ctx_l1_neg(ctx));
+    if ((l1x_bits == nullptr) != (l1x_w == nullptr)) {
+        return fail_message("sfnn l1x bits and weights must be passed together");
+    }
+    if (l1x_bits != nullptr) {
+        if (!ctx) return fail_message("null CUDA context");
+        if (l1x_dims == 0 || l1x_dims > SFNN_L1X_MAX_DIMS) return fail_message("sfnn l1x: dims must be 1..512");
+        if (validate_i32_buffer(ctx, const_cast<BulletOuCudaCppI32Buffer*>(l1x_bits), SFNN_L1X_WORDS * batch, "sfnn l1x bits") != 0 ||
+            validate_buffer(ctx, const_cast<BulletOuCudaCppF32Buffer*>(l1x_w), num_stacks * l1x_dims * l1_out,
+                "sfnn l1x weights") != 0) {
+            return -1;
+        }
+        if (ctx->bn[1].params) return fail_message("sfnn l1x does not support L1 batch norm");
+    }
+    struct L1xScope {
+        BulletOuCudaCppContext* ctx;
+        ~L1xScope() { if (ctx) { ctx->l1x_bits = nullptr; ctx->l1x_w = nullptr; ctx->l1x_dims = 0; ctx->l1x_fake_quant = 0; } }
+    } l1x_scope{l1x_bits != nullptr ? ctx : nullptr};
+    if (l1x_bits != nullptr) {
+        ctx->l1x_bits = l1x_bits->ptr;
+        ctx->l1x_w = l1x_w->ptr;
+        ctx->l1x_dims = l1x_dims;
+        ctx->l1x_fake_quant = (qat_l1w != nullptr && refresh_qat_l1 >= 0) ? 1 : 0;
+    }
     const size_t axis_count = sfnn_factorizer_axis_count(
         num_stacks,
         factorizer_king_axis_dim,
@@ -12511,7 +12710,7 @@ extern "C" int bulletou_cuda_cpp_sfnn_backward_device(
     BulletOuCudaCppF32Buffer* l3axw_gradients,
     BulletOuCudaCppF32Buffer* l3axb_gradients) {
     const size_t l1_out = sfnn_l1_out_for_shape(l1_hidden, l1_skip);
-    const size_t l2_in = l1_hidden * 2;
+    const size_t l2_in = sfnn_l2_in_for_shape(l1_hidden, sfnn_ctx_l1_neg(ctx));
     const size_t axis_count = sfnn_factorizer_axis_count(
         num_stacks,
         factorizer_king_axis_dim,
@@ -12824,7 +13023,7 @@ int sfnn_backward_train_device_impl(
     size_t profile_ms_len,
     const float* entry_weights = nullptr) {
     const size_t l1_out = sfnn_l1_out_for_shape(l1_hidden, l1_skip);
-    const size_t l2_in = l1_hidden * 2;
+    const size_t l2_in = sfnn_l2_in_for_shape(l1_hidden, sfnn_ctx_l1_neg(ctx));
     const size_t axis_count = sfnn_factorizer_axis_count(
         num_stacks,
         factorizer_king_axis_dim,
@@ -13646,17 +13845,18 @@ extern "C" int bulletou_cuda_cpp_sfnn_validation_stats(
     size_t batch, size_t ft, size_t hidden, size_t l2_size) {
     if (set_context_device(ctx) != 0) return -1;
     if (batch == 0 || ft == 0 || hidden == 0 || l2_size == 0 ||
-        ft > SIZE_MAX / batch || hidden > SIZE_MAX / batch / 2 || l2_size > SIZE_MAX / batch)
+        ft > SIZE_MAX / batch || hidden > SIZE_MAX / batch / 3 || l2_size > SIZE_MAX / batch)
         return fail_message("invalid SFNN validation stats dimensions");
+    const size_t l2_in = sfnn_l2_in_for_shape(hidden, ctx->sfnn_l1_neg);
     if (validate_buffer(ctx, stm, batch * ft, "stats stm") != 0 ||
         validate_buffer(ctx, nstm, batch * ft, "stats nstm") != 0 ||
-        validate_buffer(ctx, l2_input, batch * hidden * 2, "stats l2 input") != 0 ||
+        validate_buffer(ctx, l2_input, batch * l2_in, "stats l2 input") != 0 ||
         validate_buffer(ctx, l2, batch * l2_size, "stats l2") != 0 ||
         validate_buffer(ctx, output, batch, "stats output") != 0 ||
         validate_buffer(ctx, partials, 5 * 256, "stats partials") != 0) return -1;
     sfnn_validation_stats_kernel<<<dim3(256, 5), 256, 0, ctx->stream>>>(
         stm->ptr, nstm->ptr, l2_input->ptr, l2->ptr, output->ptr, partials->ptr,
-        batch, ft, hidden, l2_size);
+        batch, ft, hidden, l2_size, l2_in);
     return check_kernel_launch("sfnn_validation_stats_kernel launch");
 }
 
@@ -13668,16 +13868,17 @@ extern "C" int bulletou_cuda_cpp_sfnn_unit_stats(
     size_t hidden, size_t width, size_t stacks) {
     if (set_context_device(ctx) != 0) return -1;
     if (!batch || batch > 1048576 || !ft || !hidden || !width || !stacks ||
-        ft > SIZE_MAX / batch || hidden > SIZE_MAX / batch / 2 || width > SIZE_MAX / batch ||
+        ft > SIZE_MAX / batch || hidden > SIZE_MAX / batch / 3 || width > SIZE_MAX / batch ||
         hidden > (SIZE_MAX - 1 - width) / 2)
         return fail_message("invalid unit stats dimensions");
+    const size_t l2_in = sfnn_l2_in_for_shape(hidden, ctx->sfnn_l1_neg);
     size_t stride = 1 + 2 * hidden + width;
     if (stacks > (SIZE_MAX / sizeof(int) - ft) / stride)
         return fail_message("unit stats size overflow");
     size_t len = ft + stacks * stride;
     if (validate_buffer(ctx, stm, batch*ft, "unit stats stm") != 0 ||
         validate_buffer(ctx, nstm, batch*ft, "unit stats nstm") != 0 ||
-        validate_buffer(ctx, input, batch*2*hidden, "unit stats input") != 0 ||
+        validate_buffer(ctx, input, batch*l2_in, "unit stats input") != 0 ||
         validate_buffer(ctx, l2, batch*width, "unit stats l2") != 0 ||
         validate_i32_buffer(ctx, buckets, batch, "unit stats buckets") != 0 ||
         validate_i32_buffer(ctx, counts, len, "unit stats counts") != 0) return -1;
@@ -13685,7 +13886,7 @@ extern "C" int bulletou_cuda_cpp_sfnn_unit_stats(
     if (status != cudaSuccess) return fail("clear unit stats", status);
     sfnn_unit_ft_stats_kernel<<<dim3((ft+255)/256, (batch+255)/256),256,0,ctx->stream>>>(stm->ptr,nstm->ptr,counts->ptr,batch,ft);
     if (check_kernel_launch("unit FT stats") != 0) return -1;
-    sfnn_unit_dense_stats_kernel<<<(batch+255)/256,256,0,ctx->stream>>>(input->ptr,l2->ptr,buckets->ptr,counts->ptr,batch,ft,hidden,width,stacks);
+    sfnn_unit_dense_stats_kernel<<<(batch+255)/256,256,0,ctx->stream>>>(input->ptr,l2->ptr,buckets->ptr,counts->ptr,batch,ft,hidden,width,stacks,l2_in);
     return check_kernel_launch("unit dense stats");
 }
 
@@ -14485,7 +14686,7 @@ __global__ void sfnn_ft8_exact_validation_l1(const int* ft_in, const int* bucket
 }
 __global__ void sfnn_ft8_exact_validation_l2(const int* l1, const int* buckets,
     const int* weights, const int* bias, int* output, size_t batch,
-    size_t hidden, size_t l2, size_t pad, size_t stacks, int skip) {
+    size_t hidden, size_t l2, size_t pad, size_t stacks, int skip, int neg) {
     const size_t id = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (id >= batch * l2) return;
     const size_t sample = id / l2, unit = id % l2, nout = hidden + static_cast<size_t>(skip);
@@ -14500,6 +14701,11 @@ __global__ void sfnn_ft8_exact_validation_l2(const int* l1, const int* buckets,
         const int relu = max(0, min(127, x >> 6));
         sum += static_cast<unsigned int>(sq * weights[row + j]);
         sum += static_cast<unsigned int>(relu * weights[row + hidden + j]);
+        if (neg) {
+            // `_l1neg`: clamp((-x) >> 6, 0, 127), as in the engine.
+            const int negative = static_cast<int>(max(0LL, min(127LL, (-static_cast<long long>(x)) >> 6)));
+            sum += static_cast<unsigned int>(negative * weights[row + 2 * hidden + j]);
+        }
     }
     output[id] = max(0, min(127, static_cast<int>(sum) >> 6));
 }
@@ -14545,7 +14751,8 @@ extern "C" int bulletou_sfnn_ft8_exact_validation(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppI32Buffer* dense_counts,
     size_t batch, size_t active, size_t inputs, size_t ft, size_t hidden, size_t l2,
     size_t stacks, size_t l1pad, size_t l2pad, size_t l3pad, int skip) {
-    if (!ctx || !batch || !ft || ft % 2 || !hidden || !l2 || !stacks || (skip != 0 && skip != 1))
+    if (!ctx || !batch || !ft || ft % 2 || !hidden || !l2 || !stacks || (skip != 0 && skip != 1)
+        || l2pad < sfnn_l2_in_for_shape(hidden, ctx->sfnn_l1_neg))
         return fail_message("invalid FT8 exact validation shape");
     const size_t out = hidden + static_cast<size_t>(skip);
     if ((saturation == nullptr) != (saturation_counts == nullptr) ||
@@ -14580,7 +14787,7 @@ extern "C" int bulletou_sfnn_ft8_exact_validation(BulletOuCudaCppContext* ctx,
     sfnn_ft8_exact_validation_l1<<<blocks,threads,0,ctx->stream>>>(ft_out->ptr,buckets->ptr,l1w->ptr,l1b->ptr,l1_out->ptr,batch,ft,hidden,l1pad,stacks,skip);
     if (check_kernel_launch("FT8 validation L1")) return -1;
     if (block_count_1d(batch*l2,threads,&blocks,"FT8 validation L2")) return -1;
-    sfnn_ft8_exact_validation_l2<<<blocks,threads,0,ctx->stream>>>(l1_out->ptr,buckets->ptr,l2w->ptr,l2b->ptr,l2_out->ptr,batch,hidden,l2,l2pad,stacks,skip);
+    sfnn_ft8_exact_validation_l2<<<blocks,threads,0,ctx->stream>>>(l1_out->ptr,buckets->ptr,l2w->ptr,l2b->ptr,l2_out->ptr,batch,hidden,l2,l2pad,stacks,skip,ctx->sfnn_l1_neg);
     if (check_kernel_launch("FT8 validation L2")) return -1;
     if (dense_counts) {
         if (cudaMemsetAsync(dense_counts->ptr, 0, stacks*(1+2*hidden+l2)*sizeof(int), ctx->stream) != cudaSuccess)

@@ -1734,6 +1734,7 @@ fn prepare_halfkp_direct_fast_batch(
     let max_active = HALFKP_MAX_ACTIVE_FEATURES;
     let sparse_len = batch_size * max_active;
     let mut batch = FastBatchHost {
+        l1x_bits: None,
         layout: FastBatchLayout { batch_size, max_active, output_size: 1, hand_count_dim: 0 },
         stm: vec![-1; sparse_len],
         nstm: vec![-1; sparse_len],
@@ -1828,6 +1829,7 @@ fn prepare_kp_direct_fast_batch(
     let max_active = KP_MAX_ACTIVE;
     let sparse_len = batch_size * max_active;
     let mut batch = FastBatchHost {
+        l1x_bits: None,
         layout: FastBatchLayout { batch_size, max_active, output_size: 1, hand_count_dim: 0 },
         stm: vec![-1; sparse_len],
         nstm: vec![-1; sparse_len],
@@ -3007,6 +3009,7 @@ fn prepare_sfnn_fast_batch_from_board_features(
     let hard_progress_params = config.hard_progress_params.as_ref();
     let collect_progress_features = progress_enabled && hard_progress_params.is_none();
     let mut batch = FastBatchHost {
+        l1x_bits: None,
         layout: FastBatchLayout { batch_size, max_active, output_size: 1, hand_count_dim: 0 },
         stm: vec![-1; sparse_len],
         nstm: vec![-1; sparse_len],
@@ -3030,6 +3033,17 @@ fn prepare_sfnn_fast_batch_from_board_features(
     let rscale = 1.0 / config.scale;
     let layerstack_bucket = config.layerstack_bucket;
     let wrm_score_table = config.win_rate_model.then(|| win_rate_model_score_table(config.wrm_target));
+    // `_l1decl` / `_l1kingpos` の SFNN だけ埋める。並列の分割を揃えるため、使わないときも同じ長さで確保する。
+    let l1x_spec = super::sfnn_l1x::sfnn_l1x_spec();
+    let l1x_enabled = l1x_spec != 0;
+    const L1X_WORDS: usize = super::sfnn_l1x::SFNN_L1X_WORDS_PER_SAMPLE;
+    // `_l1progressN` は固定の進行度パラメーター (--sfnn-progress-bin など) から作る。
+    assert!(
+        super::sfnn_l1x::sfnn_l1x_progress_buckets(l1x_spec) == 0 || hard_progress_params.is_some(),
+        "SFNN l1progressN requires fixed progress params"
+    );
+    // 1 局面あたり i32 16 個 (word k は bit 32k..32k+31)。
+    let mut l1x_bits = vec![0i32; L1X_WORDS * batch_size];
     let zero_records = AtomicUsize::new(0);
     let overflow = AtomicUsize::new(0);
     let largest_row = AtomicUsize::new(0);
@@ -3041,6 +3055,7 @@ fn prepare_sfnn_fast_batch_from_board_features(
                       buckets_chunk: &mut [i32],
                       targets_chunk: &mut [f32],
                       weights_chunk: &mut [f32],
+                      l1x_chunk: &mut [i32],
                       mut progress_base_chunk: Option<&mut [i32]>,
                       mut progress_active_chunk: Option<&mut [i32]>| {
         let mut progress_indices = Vec::<usize>::with_capacity(SHOGI_SFNN_PROGRESS_MAX_ACTIVE);
@@ -3056,6 +3071,10 @@ fn prepare_sfnn_fast_batch_from_board_features(
                 continue;
             }
             let board = pos.decode();
+            if l1x_enabled {
+                let words = super::sfnn_l1x::sfnn_l1x_bits_words(&board, l1x_spec, hard_progress_params);
+                l1x_chunk[L1X_WORDS * i..L1X_WORDS * (i + 1)].copy_from_slice(&words);
+            }
             let sparse_offset = max_active * i;
             let (stm_count, nstm_count) = fill_features(
                 &board,
@@ -3153,8 +3172,9 @@ fn prepare_sfnn_fast_batch_from_board_features(
                 .zip(batch.buckets.par_chunks_mut(chunk_size))
                 .zip(batch.targets.par_chunks_mut(chunk_size))
                 .zip(batch.weights.par_chunks_mut(chunk_size))
+                .zip(l1x_bits.par_chunks_mut(L1X_WORDS * chunk_size))
                 .for_each(
-                    |(((((data_chunk, stm_chunk), nstm_chunk), buckets_chunk), targets_chunk), weights_chunk)| {
+                    |((((((data_chunk, stm_chunk), nstm_chunk), buckets_chunk), targets_chunk), weights_chunk), l1x_chunk)| {
                         let (chunk_index, data_chunk) = data_chunk;
                         fill_chunk(
                             chunk_index,
@@ -3164,6 +3184,7 @@ fn prepare_sfnn_fast_batch_from_board_features(
                             buckets_chunk,
                             targets_chunk,
                             weights_chunk,
+                            l1x_chunk,
                             None,
                             None,
                         );
@@ -3188,13 +3209,17 @@ fn prepare_sfnn_fast_batch_from_board_features(
                 .zip(batch.weights.par_chunks_mut(chunk_size))
                 .zip(progress.base_buckets.par_chunks_mut(chunk_size))
                 .zip(progress.active_indices.par_chunks_mut(progress_chunk_size))
+                .zip(l1x_bits.par_chunks_mut(L1X_WORDS * chunk_size))
                 .for_each(
                     |(
                         (
-                            (((((data_chunk, stm_chunk), nstm_chunk), buckets_chunk), targets_chunk), weights_chunk),
-                            progress_base_chunk,
+                            (
+                                (((((data_chunk, stm_chunk), nstm_chunk), buckets_chunk), targets_chunk), weights_chunk),
+                                progress_base_chunk,
+                            ),
+                            progress_active_chunk,
                         ),
-                        progress_active_chunk,
+                        l1x_chunk,
                     )| {
                         let (chunk_index, data_chunk) = data_chunk;
                         fill_chunk(
@@ -3205,6 +3230,7 @@ fn prepare_sfnn_fast_batch_from_board_features(
                             buckets_chunk,
                             targets_chunk,
                             weights_chunk,
+                            l1x_chunk,
                             Some(progress_base_chunk),
                             Some(progress_active_chunk),
                         );
@@ -3232,6 +3258,7 @@ fn prepare_sfnn_fast_batch_from_board_features(
                     &mut batch.buckets[start..end],
                     &mut batch.targets[start..end],
                     &mut batch.weights[start..end],
+                    &mut l1x_bits[L1X_WORDS * start..L1X_WORDS * end],
                     Some(progress_base),
                     Some(progress_active),
                 );
@@ -3244,6 +3271,7 @@ fn prepare_sfnn_fast_batch_from_board_features(
                     &mut batch.buckets[start..end],
                     &mut batch.targets[start..end],
                     &mut batch.weights[start..end],
+                    &mut l1x_bits[L1X_WORDS * start..L1X_WORDS * end],
                     None,
                     None,
                 );
@@ -3270,6 +3298,9 @@ fn prepare_sfnn_fast_batch_from_board_features(
             batch.nstm.truncate(batch_size * stride);
             batch.layout.max_active = stride;
         }
+    }
+    if l1x_enabled {
+        batch.l1x_bits = Some(l1x_bits);
     }
     let skipped = zero_records.load(Ordering::Relaxed);
     if skipped != 0 {
@@ -3403,7 +3434,7 @@ mod tests {
             let batch = FastBatchHost { layout: crate::value::fast_batch::FastBatchLayout {
                 batch_size: 1, max_active: n, output_size: 1, hand_count_dim: 0 },
                 stm: first.clone(), nstm: second.clone(), buckets: vec![0], targets: vec![0.5],
-                weights: vec![1.0], hand_count: None, progress: None };
+                weights: vec![1.0], hand_count: None, progress: None, l1x_bits: None };
             let packed = maybe_pack_sparse24(&batch, &rx, &tx).unwrap();
             for (bytes, expected) in [packed.slices().0, packed.slices().1].into_iter().zip([first, second]) {
                 for (i, &value) in expected.iter().enumerate() {

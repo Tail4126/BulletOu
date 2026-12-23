@@ -75,6 +75,12 @@ impl Context {
         check(unsafe { ffi::bulletou_cuda_cpp_context_take_ft_half_grad_counts(self.as_ptr(), counts.as_mut_ptr()) })?;
         Ok(counts)
     }
+    /// `_l1neg`: the SFNN L2 input is `[square | linear | negative linear]` (3 * H1).
+    /// Set by every SFNN call from its shape; the backend sizes and validates L2 inputs with it.
+    pub fn set_sfnn_l1_neg(&self, enabled: bool) -> Result<()> {
+        check(unsafe { ffi::bulletou_cuda_cpp_context_set_sfnn_l1_neg(self.as_ptr(), i32::from(enabled)) })
+    }
+
     pub fn set_sfnn_ft_fp16(&self, enabled: bool) -> Result<()> {
         check(unsafe { ffi::bulletou_cuda_cpp_context_set_sfnn_ft_fp16(self.as_ptr(), i32::from(enabled)) })?;
         self.sfnn_ft_fp16.set(enabled);
@@ -585,6 +591,8 @@ impl Drop for I32Buffer {
 pub struct SfnnFt8ExactWeights {
     pub inputs: usize, pub ft: usize, pub hidden: usize, pub l2: usize, pub stacks: usize,
     pub l1pad: usize, pub l2pad: usize, pub l3pad: usize, pub skip: bool,
+    /// `_l1neg`: L2 input is `[square | linear | negative linear]` (3 * hidden).
+    pub neg: bool,
     pub l0w: Vec<i16>, pub l0b: Vec<i16>, pub l1w: Vec<i8>, pub l1b: Vec<i32>,
     pub l2w: Vec<i8>, pub l2b: Vec<i32>, pub l3w: Vec<i8>, pub l3b: Vec<i32>,
 }
@@ -628,7 +636,7 @@ fn sfnn_ft8_exact_validation_inner(ctx: &Context, weights: &SfnnFt8ExactWeights,
     };
     if active == 0 || chunk_size == 0 || stm.len() != batch.saturating_mul(active) || nstm.len() != stm.len()
         || w.inputs == 0 || w.ft == 0 || w.ft % 2 != 0 || w.hidden == 0 || w.l2 == 0 || w.stacks == 0
-        || w.l1pad < w.ft || w.l2pad < w.hidden.saturating_mul(2) || w.l3pad < w.l2
+        || w.l1pad < w.ft || w.l2pad < w.hidden.saturating_mul(if w.neg { 3 } else { 2 }) || w.l3pad < w.l2
         || w.l0w.len() != l0_len || w.l0b.len() != w.ft || w.l1w.len() != l1_len || w.l1b.len() != l1b_len
         || w.l2w.len() != l2_len || w.l2b.len() != l2b_len || w.l3w.len() != l3_len || w.l3b.len() != w.stacks
         || buckets.iter().any(|&x| x < 0 || x as usize >= w.stacks)
@@ -661,6 +669,7 @@ fn sfnn_ft8_exact_validation_inner(ctx: &Context, weights: &SfnnFt8ExactWeights,
         stm_d.upload(ctx, &stm[start * active..(start + n) * active])?;
         nstm_d.upload(ctx, &nstm[start * active..(start + n) * active])?;
         buckets_d.upload(ctx, &buckets[start..start + n])?;
+        ctx.set_sfnn_l1_neg(w.neg)?;
         check(unsafe { ffi::bulletou_sfnn_ft8_exact_validation(ctx.as_ptr(), stm_d.as_ptr(), nstm_d.as_ptr(),
             buckets_d.as_ptr(), l0w.as_ptr(), l0b.as_ptr(), l1w.as_ptr(), l1b.as_ptr(), l2w.as_ptr(), l2b.as_ptr(),
             l3w.as_ptr(), l3b.as_ptr(), ft_d.as_ptr(), l1_d.as_ptr(), l2_d.as_ptr(), out_d.as_ptr(),
@@ -1061,6 +1070,10 @@ pub struct SfnnForwardShape {
     /// derive this automatically: H1=7/15/31/... uses the skip connection,
     /// while H1=8/16/32/... does not.
     pub l1_skip: bool,
+    /// `_l1neg`: the L2 input also has the negative-side clipped ReLU of each L1
+    /// hidden output, so it is `[square | linear | negative linear]` (3 * H1)
+    /// instead of `[square | linear]` (2 * H1).
+    pub l1_neg: bool,
     pub l2_size: usize,
     pub num_stacks: usize,
     /// `1` means normal dense stacked L1 unless the common+shard fields
@@ -1105,8 +1118,14 @@ impl SfnnForwardShape {
         self.l1_hidden + usize::from(self.l1_skip)
     }
 
+    /// Number of L2 input branches per L1 hidden output (square, linear and,
+    /// with `_l1neg`, negative linear).
+    pub fn l2_branches(self) -> usize {
+        if self.l1_neg { 3 } else { 2 }
+    }
+
     pub fn l2_in(self) -> usize {
-        self.l1_hidden * 2
+        self.l1_hidden * self.l2_branches()
     }
 
     pub fn pairwise_size(self) -> usize {
@@ -1654,6 +1673,8 @@ pub struct SfnnForwardDeviceBatch {
     pub stm_indices: I32Buffer,
     pub nstm_indices: I32Buffer,
     pub buckets: I32Buffer,
+    /// `_l1decl` などの l1x だけ: 局面ごとの fc_0 に足す入力の bit (1 局面あたり i32 16 個)。`set_l1x_bits` で設定する。
+    pub l1x_bits: Option<I32Buffer>,
 }
 
 impl SfnnForwardDeviceBatch {
@@ -1665,7 +1686,17 @@ impl SfnnForwardDeviceBatch {
             stm_indices: I32Buffer::from_host(ctx, batch.stm_indices)?,
             nstm_indices: I32Buffer::from_host(ctx, batch.nstm_indices)?,
             buckets: I32Buffer::from_host(ctx, batch.buckets)?,
+            l1x_bits: None,
         })
+    }
+
+    /// fc_0 に足す入力の bit を設定する (l1x のときだけ使う)。1 局面あたり i32 16 個 (word k は bit 32k..32k+31)。
+    pub fn set_l1x_bits(&mut self, ctx: &Context, bits: &[i32]) -> Result<()> {
+        expect_len("device sfnn l1x bits", SFNN_L1X_WORDS_PER_SAMPLE * self.batch_size, bits.len())?;
+        if self.l1x_bits.is_none() {
+            self.l1x_bits = Some(I32Buffer::new(ctx, SFNN_L1X_WORDS_PER_SAMPLE * self.batch_size)?);
+        }
+        self.l1x_bits.as_ref().expect("allocated above").upload(ctx, bits)
     }
 
     fn validate(&self) -> Result<()> {
@@ -1675,8 +1706,40 @@ impl SfnnForwardDeviceBatch {
             .ok_or_else(|| CudaCppError::message("SFNN sparse batch length overflow"))?;
         expect_len("device sfnn stm_indices", sparse_len, self.stm_indices.len())?;
         expect_len("device sfnn nstm_indices", sparse_len, self.nstm_indices.len())?;
+        if let Some(bits) = &self.l1x_bits {
+            expect_len("device sfnn l1x bits", SFNN_L1X_WORDS_PER_SAMPLE * self.batch_size, bits.len())?;
+        }
         expect_len("device sfnn buckets", self.batch_size, self.buckets.len())
     }
+}
+
+/// fc_0 に足す入力 (`_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` / `_l1pawnfile` / `_l1pawnrank`) の数の上限。
+/// `bulletou_lib::value::sfnn_l1x::SFNN_L1X_MAX_DIMS` と CUDA 側の `SFNN_L1X_MAX_DIMS` と同じにすること。
+pub const SFNN_L1X_MAX_DIMS: usize = 512;
+/// l1x の bit は 1 局面あたり i32 16 個 (word k は bit 32k..32k+31)。
+pub const SFNN_L1X_WORDS_PER_SAMPLE: usize = SFNN_L1X_MAX_DIMS / 32;
+
+/// l1x の重みを nn.bin と同じ int8 (64 倍、0.5 は 0 から遠い方に丸める) にして戻す。
+pub fn sfnn_l1x_quantize_dequant(w: f32) -> f32 {
+    ((f64::from(w) * 64.0).round().clamp(-128.0, 127.0) / 64.0) as f32
+}
+
+/// l1x の重みの長さ (`[stack][bit][l1_out]`)。
+pub fn sfnn_l1x_weights_len(shape: SfnnForwardShape, dims: usize) -> usize {
+    shape.num_stacks * dims * shape.l1_out()
+}
+
+/// l1x の重みの長さから入力の数を求める (1..=512 で、割り切れなければエラー)。
+pub fn sfnn_l1x_dims_from_len(shape: SfnnForwardShape, len: usize) -> Result<usize> {
+    let per_bit = shape.num_stacks * shape.l1_out();
+    if per_bit == 0 || len % per_bit != 0 {
+        return Err(CudaCppError::message(format!("SFNN l1x weights length {len} is not a multiple of stacks * l1_out ({per_bit})")));
+    }
+    let dims = len / per_bit;
+    if dims == 0 || dims > SFNN_L1X_MAX_DIMS {
+        return Err(CudaCppError::message(format!("SFNN l1x inputs must be 1..={SFNN_L1X_MAX_DIMS}, got {dims}")));
+    }
+    Ok(dims)
 }
 
 #[derive(Debug)]
@@ -1702,6 +1765,8 @@ pub struct SfnnForwardDeviceWeights {
     pub l3fb: Option<F32Buffer>,
     pub l3axw: Option<F32Buffer>,
     pub l3axb: Option<F32Buffer>,
+    /// `_l1decl` などの l1x だけ: fc_0 に足す入力の L1 の重み (`[stack][bit][l1_out]`)。
+    pub l1xw: Option<F32Buffer>,
 }
 
 fn upload_optional_f32(ctx: &Context, label: &str, dst: &Option<F32Buffer>, values: Option<&[f32]>) -> Result<()> {
@@ -1764,6 +1829,7 @@ impl SfnnForwardDeviceWeights {
             l3fb: None,
             l3axw: None,
             l3axb: None,
+            l1xw: None,
         })
     }
 
@@ -1791,6 +1857,7 @@ impl SfnnForwardDeviceWeights {
             l3fb: weights.l3fb.map(|values| F32Buffer::from_host(ctx, values)).transpose()?,
             l3axw: weights.l3axw.map(|values| F32Buffer::from_host(ctx, values)).transpose()?,
             l3axb: weights.l3axb.map(|values| F32Buffer::from_host(ctx, values)).transpose()?,
+            l1xw: None,
         })
     }
 
@@ -1849,6 +1916,7 @@ impl SfnnForwardDeviceWeights {
             l3fb: clone_optional_f32_device(ctx, &self.l3fb)?,
             l3axw: clone_optional_f32_device(ctx, &self.l3axw)?,
             l3axb: clone_optional_f32_device(ctx, &self.l3axb)?,
+            l1xw: clone_optional_f32_device(ctx, &self.l1xw)?,
         })
     }
 
@@ -1880,7 +1948,8 @@ impl SfnnForwardDeviceWeights {
         copy_optional_f32_device(ctx, "sfnn l3fw", &self.l3fw, &src.l3fw)?;
         copy_optional_f32_device(ctx, "sfnn l3fb", &self.l3fb, &src.l3fb)?;
         copy_optional_f32_device(ctx, "sfnn l3axw", &self.l3axw, &src.l3axw)?;
-        copy_optional_f32_device(ctx, "sfnn l3axb", &self.l3axb, &src.l3axb)
+        copy_optional_f32_device(ctx, "sfnn l3axb", &self.l3axb, &src.l3axb)?;
+        copy_optional_f32_device(ctx, "sfnn l1xw", &self.l1xw, &src.l1xw)
     }
 
     fn validate(&self) -> Result<()> {
@@ -1893,6 +1962,9 @@ impl SfnnForwardDeviceWeights {
         )?;
         expect_len("device sfnn l0b", shape.ft_size, self.l0b.len())?;
         expect_len("device sfnn l1w", shape.l1w_len()?, self.l1w.len())?;
+        if let Some(l1xw) = &self.l1xw {
+            sfnn_l1x_dims_from_len(shape, l1xw.len())?;
+        }
         expect_len(
             "device sfnn l1b",
             checked_product("sfnn l1b", &[shape.num_stacks, shape.l1_out()])?,
@@ -2084,6 +2156,7 @@ impl SfnnForwardWorkspace {
         self.validate()?;
         expect_len("validation stats partials", 1280, partials.len())?;
         let shape = self.layout.shape;
+        ctx.set_sfnn_l1_neg(shape.l1_neg)?;
         // SAFETY: buffers are validated above; the backend checks context and lengths.
         check(unsafe {
             ffi::bulletou_cuda_cpp_sfnn_validation_stats(
@@ -2295,9 +2368,20 @@ fn sfnn_forward_device_with_factorizer_impl(
         (Some(_), Some(_)) | (None, None) => (std::ptr::null_mut(), std::ptr::null_mut(), 0),
         _ => return Err(CudaCppError::message("SFNN factorized L1 state is partial")),
     };
+    let (l1x_bits_ptr, l1x_w_ptr, l1x_dims) = match (&weights.l1xw, &batch.l1x_bits) {
+        (Some(w), Some(bits)) => {
+            let dims = sfnn_l1x_dims_from_len(shape, w.len())?;
+            (bits.as_ptr(), w.as_ptr(), dims)
+        }
+        (Some(_), None) => {
+            return Err(CudaCppError::message("SFNN l1x weights are present but the batch has no l1x bits"));
+        }
+        (None, _) => (std::ptr::null_mut(), std::ptr::null_mut(), 0),
+    };
     // Validation keeps its FP32 semantics, even when called on a training runner.
     let qat = workspace.qat_l1.as_ref().filter(|_| training);
     workspace.qat_l1_active.set(false);
+    ctx.set_sfnn_l1_neg(shape.l1_neg)?;
     // SAFETY: all device buffers have been length-validated; backend validates device ownership.
     check(unsafe {
         ffi::bulletou_cuda_cpp_sfnn_forward_device(
@@ -2369,6 +2453,9 @@ fn sfnn_forward_device_with_factorizer_impl(
             qat.map_or(std::ptr::null_mut(), |q| q.weights.as_ptr()),
             qat.map_or(std::ptr::null_mut(), |q| q.bias.as_ptr()),
             qat.map_or(0, |q| if q.quantized { i32::from(q.refresh.get()) } else if q.refresh.get() { -2 } else { -1 }),
+            l1x_bits_ptr,
+            l1x_w_ptr,
+            l1x_dims,
         )
     })?;
     if let Some(qat) = qat {
@@ -2499,6 +2586,8 @@ fn sfnn_build_quantized_proxy_device_impl(
         (Some(_), Some(_)) | (None, None) => (std::ptr::null_mut(), std::ptr::null_mut(), 0),
         _ => return Err(CudaCppError::message("SFNN axis-factorized L3 state is partial")),
     };
+
+    ctx.set_sfnn_l1_neg(shape.l1_neg)?;
 
     // SAFETY: all buffers and shapes are validated above; backend validates device ownership and lengths.
     check(unsafe {
@@ -3846,6 +3935,7 @@ fn sfnn_backward_train_profile_device_with_factorizer_alpha_impl(
     };
 
     let mut profile_ms = [0.0f32; 7];
+    ctx.set_sfnn_l1_neg(shape.l1_neg)?;
     // SAFETY: all device buffers have been length-validated; backend validates device ownership.
     check(unsafe {
         ffi::bulletou_cuda_cpp_sfnn_backward_train_profile_device(
@@ -4041,6 +4131,7 @@ fn sfnn_backward_device_impl(
         _ => return Err(CudaCppError::message("SFNN axis-factorized L3 state is partial")),
     };
 
+    ctx.set_sfnn_l1_neg(shape.l1_neg)?;
     // SAFETY: all device buffers have been length-validated; backend validates device ownership.
     let rc = unsafe {
         if use_train_entry {
@@ -6213,6 +6304,8 @@ pub struct SfnnTrainWeightsReadback {
     pub l3fb: Option<Vec<f32>>,
     pub l3axw: Option<Vec<f32>>,
     pub l3axb: Option<Vec<f32>>,
+    /// `_l1decl` などの l1x だけ: fc_0 に足す入力の L1 の重み (`[stack][bit][l1_out]`)。
+    pub l1xw: Option<Vec<f32>>,
 }
 
 #[derive(Debug)]
@@ -6243,6 +6336,7 @@ impl SfnnTrainStepUploadSlot {
             .ok_or_else(|| CudaCppError::message("SFNN upload slot sparse length overflow"))?;
         Ok(Self {
             device_batch: SfnnForwardDeviceBatch {
+                l1x_bits: None,
                 batch_size,
                 max_active,
                 stm_indices: I32Buffer::new(ctx, sparse_len)?,
@@ -6365,6 +6459,32 @@ pub struct SfnnTrainStepRunner {
     pub backward_workspace: SfnnBackwardWorkspace,
     pub upload_slots: Vec<SfnnTrainStepUploadSlot>,
     pub next_upload_slot: usize,
+    /// `_l1decl` などの l1x だけ: fc_0 に足す入力の L1 の重みの勾配と optimizer の状態。重みは `weights.l1xw`。
+    pub l1x: Option<SfnnL1xTrainState>,
+}
+
+/// l1x (`_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` / `_l1pawnfile` / `_l1pawnrank`) の学習状態。
+#[derive(Debug)]
+pub struct SfnnL1xTrainState {
+    /// 入力の数 (`_l1decl` 32、`_l1kingpos` 24、`_l1hand` 76、`_l1progressN` N-1、`_l1pawnfile` 18、`_l1pawnrank` 144 の和)。
+    pub dims: usize,
+    pub gradients: F32Buffer,
+    pub optimizer: RangerParamState,
+    /// 次の step で使う bit (`stage_l1x_bits`)。step で使うと空になる。
+    pending_bits: Option<Vec<i32>>,
+}
+
+/// l1x の重みと optimizer の状態の読み出し (checkpoint 用。どれも `[stack][bit][l1_out]`)。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SfnnL1xReadback {
+    /// 入力の数 (`[stack][bit][l1_out]` の bit の数)。
+    pub dims: usize,
+    /// LayerStack の数 (`[stack][bit][l1_out]` の stack の数)。
+    pub stacks: usize,
+    pub weights: Vec<f32>,
+    pub momentum: Vec<f32>,
+    pub velocity: Vec<f32>,
+    pub slow_params: Vec<f32>,
 }
 
 #[derive(Debug)]
@@ -6387,6 +6507,8 @@ pub struct SfnnTrainStepRunnerSnapshot {
     pub optimizer_states: SfnnRangerOptimizerStates,
     pub factorizer: SfnnFactorizerActive,
     pub factorizer_alpha: SfnnFactorizerAlpha,
+    /// l1x の optimizer の状態 (重みは `weights.l1xw`)。
+    pub l1x_optimizer: Option<RangerParamState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6470,6 +6592,8 @@ pub struct SfnnLayerLrMultipliers {
     pub l1_center: bool,
     /// Project folded L1 fast/slow weights after updates; does not change biases or moments.
     pub l1_effective_weight_clip: bool,
+    /// (パッチ) l1x の追加の入力の重みにも、L1 の重みと同じ weight decay (dense_weight_decay) をかける。
+    pub l1x_weight_decay: bool,
     pub ft_saturation_penalty: f32,
     pub ft_saturation_rate: f32,
     pub ft_saturation_patience: usize,
@@ -6511,6 +6635,7 @@ impl Default for SfnnLayerLrMultipliers {
             l2_l3_center: false,
             l1_center: false,
             l1_effective_weight_clip: false,
+            l1x_weight_decay: true,
             ft_saturation_penalty: 0.0,
             ft_saturation_rate: 0.2,
             ft_saturation_patience: 1,
@@ -6774,6 +6899,16 @@ impl SfnnTrainStepRunner {
             }
             scales.push(scale);
         }
+        // l1x (`_l1decl` など) の重みは L1 の重みと同じ学習率で更新するので、
+        // L1 の重みの組 (ratios[2]) と同じ比で momentum を直す。
+        if let (Some(l1x), ratio) = (&self.l1x, ratios[2]) {
+            if ratio != 1.0 {
+                let scale = F32Buffer::from_host(ctx, &[ratio])?;
+                let momentum = &l1x.optimizer.momentum;
+                scale_axis_rows_f32_device(ctx, momentum, &scale, 1, momentum.len())?;
+                scales.push(scale);
+            }
+        }
         // The temporary scale buffer must remain alive until every kernel has
         // consumed it, including when training uses asynchronous uploads.
         ctx.synchronize()
@@ -6826,11 +6961,36 @@ impl SfnnTrainStepRunner {
     /// Build the quantized inference model, folding BN on-device when enabled.
     pub fn build_quantized_proxy(&self,ctx:&Context,base_input_size:usize,virtual_rows:usize,
         proxy:&SfnnForwardDeviceWeights)->Result<()> {
+        if self.weights.l1xw.is_some() {
+            return Err(CudaCppError::message("SFNN l1x requires build_quantized_proxy_mut"));
+        }
         let _bn=self.batch_norm.as_ref().map(|b|b.bind(ctx,1,false)).transpose()?;
         sfnn_build_quantized_proxy_device(ctx,base_input_size,virtual_rows,&self.weights,proxy,
             self.factorizer,self.factorizer_alpha,
             self.residual_count_gates_enabled.then_some(&self.residual_count_gates_by_stack),
             self.factorizer_axis_confidences_enabled.then_some(&self.factorizer_axis_confidences))
+    }
+
+    /// `build_quantized_proxy` と同じだが、l1x の重みも (int8 の格子に丸めて) proxy に入れる。
+    pub fn build_quantized_proxy_mut(&self,ctx:&Context,base_input_size:usize,virtual_rows:usize,
+        proxy:&mut SfnnForwardDeviceWeights)->Result<()> {
+        let _bn=self.batch_norm.as_ref().map(|b|b.bind(ctx,1,false)).transpose()?;
+        sfnn_build_quantized_proxy_device(ctx,base_input_size,virtual_rows,&self.weights,proxy,
+            self.factorizer,self.factorizer_alpha,
+            self.residual_count_gates_enabled.then_some(&self.residual_count_gates_by_stack),
+            self.factorizer_axis_confidences_enabled.then_some(&self.factorizer_axis_confidences))?;
+        // l1x: nn.bin と同じ int8 (64 倍) の格子に丸めた重みを使う。
+        match &self.weights.l1xw {
+            Some(w) => {
+                let q: Vec<f32> = w.download(ctx)?.iter().map(|&x| sfnn_l1x_quantize_dequant(x)).collect();
+                match &proxy.l1xw {
+                    Some(p) if p.len() == q.len() => p.upload(ctx, &q)?,
+                    _ => proxy.l1xw = Some(F32Buffer::from_host(ctx, &q)?),
+                }
+            }
+            None => proxy.l1xw = None,
+        }
+        Ok(())
     }
     fn prepare_l1_qat(&mut self, ctx: &Context, enabled: bool) -> Result<()> {
         // The selected-layer wrapper temporarily owns its buffers during a
@@ -6971,6 +7131,7 @@ impl SfnnTrainStepRunner {
             ft_half_moments_clipped_pending: 0,
             ft_half_moments_nan_pending: 0,
             device_batch: SfnnForwardDeviceBatch {
+                l1x_bits: None,
                 batch_size,
                 max_active,
                 stm_indices: I32Buffer::new(ctx, sparse_len)?,
@@ -7014,7 +7175,151 @@ impl SfnnTrainStepRunner {
             backward_workspace,
             upload_slots,
             next_upload_slot: 0,
+            l1x: None,
         })
+    }
+    /// fc_0 に足す入力 (`dims` 個) を有効にする。`state` がなければ重みも optimizer の状態も 0 から始める。
+    pub fn enable_l1x(&mut self, ctx: &Context, dims: usize, state: Option<&SfnnL1xReadback>) -> Result<()> {
+        if dims == 0 || dims > SFNN_L1X_MAX_DIMS {
+            return Err(CudaCppError::message(format!("SFNN l1x inputs must be 1..={SFNN_L1X_MAX_DIMS}, got {dims}")));
+        }
+        if self.batch_norm.is_some() {
+            return Err(CudaCppError::message("SFNN l1x does not support batch norm"));
+        }
+        if self.shape.has_compact_l1() || self.shape.has_grouped_l1() {
+            return Err(CudaCppError::message("SFNN l1x does not support common+shard / grouped L1"));
+        }
+        let len = sfnn_l1x_weights_len(self.shape, dims);
+        let zeros = vec![0.0f32; len];
+        let (w, m, v, slow) = match state {
+            Some(st) => {
+                if st.dims != dims {
+                    return Err(CudaCppError::message(format!("SFNN l1x state has {} inputs, expected {dims}", st.dims)));
+                }
+                expect_len("l1x weights", len, st.weights.len())?;
+                expect_len("l1x momentum", len, st.momentum.len())?;
+                expect_len("l1x velocity", len, st.velocity.len())?;
+                expect_len("l1x slow_params", len, st.slow_params.len())?;
+                (st.weights.as_slice(), st.momentum.as_slice(), st.velocity.as_slice(), st.slow_params.as_slice())
+            }
+            None => (zeros.as_slice(), zeros.as_slice(), zeros.as_slice(), zeros.as_slice()),
+        };
+        self.weights.l1xw = Some(F32Buffer::from_host(ctx, w)?);
+        let gradients = F32Buffer::new(ctx, len)?;
+        gradients.fill(ctx, 0.0)?;
+        let optimizer = RangerParamState::from_host_state(ctx, len, RangerParamHostState {
+            momentum: m,
+            velocity: v,
+            slow_params: slow,
+        })?;
+        self.l1x = Some(SfnnL1xTrainState { dims, gradients, optimizer, pending_bits: None });
+        Ok(())
+    }
+
+    pub fn l1x_enabled(&self) -> bool {
+        self.l1x.is_some()
+    }
+
+    /// 次の step の batch の、fc_0 に足す入力の bit を渡す (l1x が有効なときは step ごとに必ず呼ぶ)。
+    pub fn stage_l1x_bits(&mut self, bits: &[i32]) -> Result<()> {
+        let batch_size = self.batch_size;
+        let l1x = self.l1x.as_mut().ok_or_else(|| CudaCppError::message("SFNN l1x is not enabled"))?;
+        expect_len("sfnn staged l1x bits", SFNN_L1X_WORDS_PER_SAMPLE * batch_size, bits.len())?;
+        l1x.pending_bits = Some(bits.to_vec());
+        Ok(())
+    }
+
+    fn take_staged_l1x_bits(&mut self, ctx: &Context, slot: Option<usize>) -> Result<()> {
+        let Some(l1x) = self.l1x.as_mut() else { return Ok(()) };
+        let bits = l1x.pending_bits.take()
+            .ok_or_else(|| CudaCppError::message("SFNN l1x bits were not staged for this step"))?;
+        match slot {
+            Some(i) => self.upload_slots[i].device_batch.set_l1x_bits(ctx, &bits),
+            None => self.device_batch.set_l1x_bits(ctx, &bits),
+        }
+    }
+
+    fn accumulate_l1x_gradients(&self, ctx: &Context, batch: &SfnnForwardDeviceBatch) -> Result<()> {
+        let Some(l1x) = &self.l1x else { return Ok(()) };
+        let bits = batch.l1x_bits.as_ref()
+            .ok_or_else(|| CudaCppError::message("SFNN l1x bits are missing in the train batch"))?;
+        // SAFETY: all buffers are length-validated by the backend.
+        check(unsafe {
+            ffi::bulletou_cuda_cpp_sfnn_l1x_backward_device(
+                ctx.as_ptr(),
+                bits.as_ptr(),
+                batch.buckets.as_ptr(),
+                self.backward_workspace.l1_gradients.as_ptr(),
+                l1x.gradients.as_ptr(),
+                batch.batch_size,
+                self.shape.l1_out(),
+                self.shape.num_stacks,
+                l1x.dims,
+            )
+        })
+    }
+
+    fn update_l1x_weights(&self, ctx: &Context, params: RangerUpdateParams, lr_multipliers: SfnnLayerLrMultipliers) -> Result<()> {
+        let (Some(l1x), Some(l1xw)) = (&self.l1x, &self.weights.l1xw) else { return Ok(()) };
+        let mut p = lr_multipliers.clip_params(params, SfnnUpdateLayer::L1, SfnnUpdateParamKind::Weight);
+        // nn.bin では int8 (64 倍) にするので、その範囲に収める。
+        p.radam.min_weight = -127.0 / 64.0;
+        p.radam.max_weight = 127.0 / 64.0;
+        // weight decay は L1 の重みと同じ (dense_weight_decay)。--sfnn-l1x-weight-decay false のときはかけない。
+        if !lr_multipliers.l1x_weight_decay {
+            p.radam.decay = 0.0;
+        }
+        let lr = lr_multipliers.param_multiplier(SfnnUpdateLayer::L1, SfnnUpdateParamKind::Weight);
+        update_param_group_with_lr_multiplier(ctx, p, &l1x.gradients, l1xw, &l1x.optimizer, lr)
+    }
+
+    /// L1 revival で作り直した L1 の unit (`bucket * l1_hidden + unit`) の l1x の重みを 0 にし、
+    /// その optimizer の状態も消す (l1x が有効でなければ何もしない)。
+    pub fn reset_l1x_l1_units(&mut self, ctx: &Context, ids: &[usize]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let (Some(l1x), Some(l1xw)) = (self.l1x.as_mut(), self.weights.l1xw.as_ref()) else { return Ok(()) };
+        let l1_hidden = self.shape.l1_hidden;
+        let l1_out = self.shape.l1_out();
+        let stacks = self.shape.num_stacks;
+        let mut w = l1xw.download(ctx)?;
+        let mut st = l1x.optimizer.download(ctx)?;
+        for &id in ids {
+            let (stack, unit) = (id / l1_hidden, id % l1_hidden);
+            if stack >= stacks {
+                return Err(CudaCppError::message("SFNN l1x L1 reset: unit id out of range"));
+            }
+            for bit in 0..l1x.dims {
+                let i = (stack * l1x.dims + bit) * l1_out + unit;
+                w[i] = 0.0;
+                st.momentum[i] = 0.0;
+                st.velocity[i] = 0.0;
+                st.slow_params[i] = 0.0;
+            }
+        }
+        l1xw.upload(ctx, &w)?;
+        l1x.optimizer = RangerParamState::from_host_state(ctx, w.len(), RangerParamHostState {
+            momentum: &st.momentum,
+            velocity: &st.velocity,
+            slow_params: &st.slow_params,
+        })?;
+        l1x.gradients.fill(ctx, 0.0)?;
+        Ok(())
+    }
+
+    /// l1x の重みと optimizer の状態を読み出す (checkpoint 用)。
+    pub fn read_l1x(&self, ctx: &Context) -> Result<Option<SfnnL1xReadback>> {
+        let (Some(l1x), Some(l1xw)) = (&self.l1x, &self.weights.l1xw) else { return Ok(None) };
+        let st = l1x.optimizer.download(ctx)?;
+        Ok(Some(SfnnL1xReadback {
+            dims: l1x.dims,
+            stacks: self.shape.num_stacks,
+            weights: l1xw.download(ctx)?,
+            momentum: st.momentum,
+            velocity: st.velocity,
+            slow_params: st.slow_params,
+        }))
     }
 
     pub fn set_residual_count_decay_by_stack(&mut self, ctx: &Context, values: Option<&[f32]>) -> Result<()> {
@@ -7600,6 +7905,7 @@ impl SfnnTrainStepRunner {
             optimizer_states: self.optimizer_states.try_clone_device(ctx, self.shape)?,
             factorizer: self.factorizer,
             factorizer_alpha: self.factorizer_alpha,
+            l1x_optimizer: self.l1x.as_ref().map(|d| d.optimizer.try_clone_device(ctx)).transpose()?,
         })
     }
 
@@ -7631,6 +7937,15 @@ impl SfnnTrainStepRunner {
         self.backward_workspace.zero_parameter_gradients(ctx)?;
         self.factorizer = src.factorizer;
         self.factorizer_alpha = src.factorizer_alpha;
+        match (&mut self.l1x, &src.l1x_optimizer) {
+            (Some(l1x), Some(opt)) => {
+                l1x.optimizer.copy_from_device(ctx, opt)?;
+                l1x.gradients.fill(ctx, 0.0)?;
+                l1x.pending_bits = None;
+            }
+            (None, None) => {}
+            _ => return Err(CudaCppError::message("SFNN l1x snapshot mismatch")),
+        }
         Ok(())
     }
 
@@ -7799,6 +8114,7 @@ impl SfnnTrainStepRunner {
         self.device_batch.buckets.upload(ctx, batch.buckets)?;
         self.targets.upload(ctx, batch.targets)?;
         self.entry_weights.upload(ctx, batch.entry_weights)?;
+        self.take_staged_l1x_bits(ctx, None)?;
 
         let ft_guard = ft_saturation_guard::prepare(self, ctx, lr_multipliers, None)?;
         sfnn_forward_train_device_with_factorizer(
@@ -7837,6 +8153,7 @@ impl SfnnTrainStepRunner {
             self.factorizer_axis_confidences(),
             &self.entry_weights,
         )?;
+        self.accumulate_l1x_gradients(ctx, &self.device_batch)?;
         ft_guard.finish(self, lr_multipliers, None)?;
         experimental_output_center::accumulate(self, ctx, lr_multipliers.l2_l3_center)?;
         l1_center::accumulate(self, ctx, lr_multipliers.l1_center)?;
@@ -7984,6 +8301,7 @@ impl SfnnTrainStepRunner {
             let slot = &mut self.upload_slots[slot_idx];
             slot.upload(upload_ctx, batch)?;
         }
+        self.take_staged_l1x_bits(ctx, Some(slot_idx))?;
         {
             let slot = &self.upload_slots[slot_idx];
             slot.wait_upload_on(ctx)?;
@@ -8023,6 +8341,7 @@ impl SfnnTrainStepRunner {
                 self.factorizer_axis_confidences(),
                 &slot.entry_weights,
             )?;
+            self.accumulate_l1x_gradients(ctx, &slot.device_batch)?;
         }
         ft_guard.finish(self, lr_multipliers, Some(slot_idx))?;
         experimental_output_center::accumulate_from_slot(self, ctx, lr_multipliers.l2_l3_center, Some(slot_idx))?;
@@ -8144,6 +8463,7 @@ impl SfnnTrainStepRunner {
         self.device_batch.buckets.upload(ctx, batch.buckets)?;
         self.targets.upload(ctx, batch.targets)?;
         self.entry_weights.upload(ctx, batch.entry_weights)?;
+        self.take_staged_l1x_bits(ctx, None)?;
         after_upload.record(ctx)?;
 
         sfnn_forward_train_device_with_factorizer(
@@ -8183,6 +8503,7 @@ impl SfnnTrainStepRunner {
             self.factorizer_axis_confidences(),
             false,
         )?;
+        self.accumulate_l1x_gradients(ctx, &self.device_batch)?;
         ft_guard.finish(self, lr_multipliers, None)?;
         after_backward.record(ctx)?;
         experimental_output_center::accumulate(self, ctx, lr_multipliers.l2_l3_center)?;
@@ -8261,6 +8582,7 @@ impl SfnnTrainStepRunner {
             l3fb: self.weights.l3fb.as_ref().map(|weights| weights.download(ctx)).transpose()?,
             l3axw: self.weights.l3axw.as_ref().map(|weights| weights.download(ctx)).transpose()?,
             l3axb: self.weights.l3axb.as_ref().map(|weights| weights.download(ctx)).transpose()?,
+            l1xw: self.weights.l1xw.as_ref().map(|weights| weights.download(ctx)).transpose()?,
         })
     }
 
@@ -8797,6 +9119,7 @@ impl SfnnTrainStepRunner {
             }
             experimental_l1_center::transform(self, ctx, c, true)?;
         }
+        self.update_l1x_weights(ctx, params, lr_multipliers)?;
         let l0w_params = lr_multipliers.clip_params(params, SfnnUpdateLayer::L0, SfnnUpdateParamKind::Weight);
         let split_ft = l0w_lr > 0.0 && ((lr_multipliers.ft_bucket_rows > 0 && lr_multipliers.ft_bucket_lr_mult != 1.0)
             || (lr_multipliers.threat_rows > 0 && lr_multipliers.threat_lr_mult != 1.0)
@@ -9307,6 +9630,7 @@ fn sfnn_add_saturation_penalty_gradients_device(
         _ => return Err(CudaCppError::message("SFNN saturation shared weight/gradient optional groups mismatch")),
     };
     let axis_count = SfnnForwardShape {
+        l1_neg: false,
         input_size: 1,
         ft_size: 1,
         l1_hidden: 1,
@@ -10137,6 +10461,7 @@ mod ffi {
             momentum: *mut BulletOuCudaCppF32Buffer, velocity: *mut BulletOuCudaCppF32Buffer,
             slow: *mut BulletOuCudaCppF32Buffer) -> i32;
         pub fn bulletou_cuda_cpp_context_set_sfnn_ft_fp16(ctx: *mut BulletOuCudaCppContext, enabled: i32) -> i32;
+        pub fn bulletou_cuda_cpp_context_set_sfnn_l1_neg(ctx: *mut BulletOuCudaCppContext, enabled: i32) -> i32;
         pub fn bulletou_cuda_cpp_context_set_sfnn_ft_fp16_grad(ctx: *mut BulletOuCudaCppContext, enabled: i32) -> i32;
         pub fn bulletou_cuda_cpp_context_set_sfnn_ft_fp16_act(ctx: *mut BulletOuCudaCppContext, enabled: i32) -> i32;
         pub fn bulletou_cuda_cpp_context_release_sfnn_ft_fp16_scratch(ctx: *mut BulletOuCudaCppContext,
@@ -10639,6 +10964,20 @@ mod ffi {
             qat_l1w: *mut BulletOuCudaCppF32Buffer,
             qat_l1b: *mut BulletOuCudaCppF32Buffer,
             refresh_qat_l1: i32,
+            l1x_bits: *mut BulletOuCudaCppI32Buffer,
+            l1x_w: *mut BulletOuCudaCppF32Buffer,
+            l1x_dims: usize,
+        ) -> i32;
+        pub fn bulletou_cuda_cpp_sfnn_l1x_backward_device(
+            ctx: *mut BulletOuCudaCppContext,
+            bits: *mut BulletOuCudaCppI32Buffer,
+            buckets: *mut BulletOuCudaCppI32Buffer,
+            l1_gradients: *mut BulletOuCudaCppF32Buffer,
+            w_gradients: *mut BulletOuCudaCppF32Buffer,
+            batch: usize,
+            l1_out: usize,
+            stacks: usize,
+            dims: usize,
         ) -> i32;
         pub fn bulletou_cuda_cpp_sfnn_build_quantized_proxy_device(
             ctx: *mut BulletOuCudaCppContext,
@@ -11131,7 +11470,7 @@ mod tests {
     fn sgd_single_bucket_bce_gradients_and_step_match_finite_difference() {
         use super::*;
         let ctx = Context::new(0).unwrap();
-        let shape = SfnnForwardShape { input_size: 4, ft_size: 4, l1_hidden: 2, l1_skip: false,
+        let shape = SfnnForwardShape { l1_neg: false, input_size: 4, ft_size: 4, l1_hidden: 2, l1_skip: false,
             l2_size: 2, num_stacks: 1, l1_group_count: 1, l1_common_size: 0, l1_shard_size: 0,
             factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0, factorizer_progress_axis: false,
             factorizer_king_hand_pair: false, factorizer_king_progress_pair: false, factorizer_hand_progress_pair: false };
@@ -11866,6 +12205,7 @@ mod tests {
         use super::*;
         let ctx = Context::new(0).unwrap();
         let shape = SfnnForwardShape {
+            l1_neg: false,
             input_size: 73305, ft_size: 2304, l1_hidden: 15, l1_skip: true, l2_size: 64,
             num_stacks: 8, l1_group_count: 1, l1_common_size: 0, l1_shard_size: 0,
             factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0, factorizer_progress_axis: false,
@@ -13354,7 +13694,7 @@ mod tests {
         const WIDTH: usize = 1024;
         const BATCH: usize = 1024;
         let ctx = Context::new(0).unwrap();
-        let shape = SfnnForwardShape { input_size: BASE + VR, ft_size: WIDTH, l1_hidden: 15,
+        let shape = SfnnForwardShape { l1_neg: false, input_size: BASE + VR, ft_size: WIDTH, l1_hidden: 15,
             l1_skip: true, l2_size: 64, num_stacks: 8, l1_group_count: 1, l1_common_size: 0,
             l1_shard_size: 0, factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0,
             factorizer_progress_axis: false, factorizer_king_hand_pair: false,
@@ -14185,6 +14525,7 @@ mod tests {
     #[test]
     fn sfnn_workspace_layout_counts_forward_activations() {
         let shape = SfnnForwardShape {
+            l1_neg: false,
             input_size: 4,
             ft_size: 4,
             l1_hidden: 2,
@@ -14250,6 +14591,7 @@ mod tests {
     #[test]
     fn sfnn_shape_validation_allows_progress_multiplier_for_axis_factorizer() {
         let shape = SfnnForwardShape {
+            l1_neg: false,
             input_size: 4,
             ft_size: 4,
             l1_hidden: 2,
@@ -14279,6 +14621,7 @@ mod tests {
     #[test]
     fn sfnn_backward_workspace_layout_counts_gradients() {
         let shape = SfnnForwardShape {
+            l1_neg: false,
             input_size: 4,
             ft_size: 4,
             l1_hidden: 2,
@@ -14321,6 +14664,7 @@ mod tests {
     #[test]
     fn sfnn_grouped_l1w_layout_is_compact() {
         let shape = SfnnForwardShape {
+            l1_neg: false,
             input_size: 133578,
             ft_size: 8192,
             l1_hidden: 15,
@@ -14351,6 +14695,7 @@ mod tests {
     #[test]
     fn sfnn_common_shard_l1w_layout_is_compact() {
         let shape = SfnnForwardShape {
+            l1_neg: false,
             input_size: 1791,
             ft_size: 3072,
             l1_hidden: 7,
@@ -14378,6 +14723,7 @@ mod tests {
         assert!(shape.l1w_len().unwrap() < shape.num_stacks * shape.l1_out() * shape.ft_size);
 
         let c0_shape = SfnnForwardShape {
+            l1_neg: false,
             input_size: 133578,
             ft_size: 8192,
             l1_hidden: 7,
@@ -14600,7 +14946,7 @@ mod tests {
     #[ignore = "requires a CUDA-capable NVIDIA GPU"]
     fn sfnn_quantized_proxy_preserves_non_finite_as_nan() {
         let ctx = Context::new(0).unwrap();
-        let shape = SfnnForwardShape { input_size: 4, ft_size: 4, l1_hidden: 2, l1_skip: true,
+        let shape = SfnnForwardShape { l1_neg: false, input_size: 4, ft_size: 4, l1_hidden: 2, l1_skip: true,
             l2_size: 2, num_stacks: 1, l1_group_count: 1, l1_common_size: 0, l1_shard_size: 0,
             factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0, factorizer_progress_axis: false,
             factorizer_king_hand_pair: false, factorizer_king_progress_pair: false, factorizer_hand_progress_pair: false };
@@ -14689,6 +15035,7 @@ mod tests {
         }
 
         let shape = SfnnForwardShape {
+            l1_neg: false,
             input_size: 4,
             ft_size: 4,
             l1_hidden: 2,
@@ -15419,6 +15766,7 @@ mod tests {
 
     pub(super) fn tiny_sfnn_shape() -> SfnnForwardShape {
         SfnnForwardShape {
+            l1_neg: false,
             input_size: 4,
             ft_size: 4,
             l1_hidden: 2,

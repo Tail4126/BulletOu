@@ -3,6 +3,7 @@ use super::*;
 
 fn shape(common: usize, shard: usize, groups: usize) -> SfnnForwardShape {
     SfnnForwardShape {
+        l1_neg: false,
         input_size: 4,
         ft_size: if shard > 0 { common + shard * groups } else { 8 },
         l1_hidden: 3,

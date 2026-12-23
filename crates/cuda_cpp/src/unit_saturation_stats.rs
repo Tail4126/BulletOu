@@ -44,6 +44,7 @@ impl SfnnUnitSaturationStats {
             return Err(CudaCppError::message("unit stats shape mismatch"));
         }
         let s = self.shape;
+        ctx.set_sfnn_l1_neg(s.l1_neg)?;
         // SAFETY: owned buffers; backend validates dimensions and buffer lengths.
         check(unsafe {
             ffi::bulletou_cuda_cpp_sfnn_unit_stats(

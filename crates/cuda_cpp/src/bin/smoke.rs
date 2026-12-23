@@ -319,6 +319,7 @@ fn tiny_nnue_weights(shape: NnueForwardShape) -> NnueForwardHostWeights<'static>
 
 fn tiny_sfnn_shape() -> SfnnForwardShape {
     SfnnForwardShape {
+        l1_neg: false,
         input_size: 4,
         ft_size: 4,
         l1_hidden: 2,

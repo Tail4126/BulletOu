@@ -1825,7 +1825,8 @@ fn build_packed_validation_batch(
         nstm.truncate(positions.len() * compact_active);
     }
     let batch = FastBatchHost { layout: FastBatchLayout { batch_size: positions.len(), max_active: compact_active, output_size: 1, hand_count_dim: 0 },
-        stm, nstm, buckets, targets: vec![0.0; positions.len()], weights: vec![1.0; positions.len()], hand_count: None, progress: None };
+        stm, nstm, buckets, targets: vec![0.0; positions.len()], weights: vec![1.0; positions.len()], hand_count: None, progress: None,
+        l1x_bits: None }; // (パッチ) l1x の入力は SFNN だけ (SFNNv20 にはない)
     batch.validate()?;
     Ok(batch)
 }
