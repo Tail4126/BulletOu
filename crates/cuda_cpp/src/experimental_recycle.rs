@@ -16,12 +16,14 @@ fn replace_group(ctx: &Context, buffer: &F32Buffer, state: &RangerParamState,
     })
 }
 
-// Algebraic operation: two constant branch contributions become L2 bias.
-fn fold(w: &mut [f32], b: &mut [f32], rows: usize, cols: usize, u: usize, h: usize, linear: f32) {
+// Algebraic operation: constant branch contributions become L2 bias.
+// `constants[k]` is the constant value of branch k (square, linear(, negative)) of unit `u`.
+fn fold(w: &mut [f32], b: &mut [f32], rows: usize, cols: usize, u: usize, h: usize, constants: &[f32]) {
     for j in 0..rows {
-        b[j] += w[j*cols+u] + linear*w[j*cols+h+u];
-        w[j*cols+u] = 0.0;
-        w[j*cols+h+u] = 0.0;
+        for (k, &c) in constants.iter().enumerate() {
+            b[j] += c*w[j*cols+k*h+u];
+            w[j*cols+k*h+u] = 0.0;
+        }
     }
 }
 
@@ -51,7 +53,8 @@ fn recycle_now(r: &SfnnTrainStepRunner, ctx: &Context, batch: &SfnnForwardDevice
         }
     }
     let (n,h,f,l1out,l2out)=(r.batch_size,r.shape.l1_hidden,r.shape.ft_size,r.shape.l1_out(),r.shape.l2_size);
-    let cols=2*h;
+    let branches=r.shape.l2_branches();
+    let cols=branches*h;
     let buckets=batch.buckets.download(ctx)?;
     let ew=entry_weights.download(ctx)?;
     let a=r.forward_workspace.l2_input.download(ctx)?;
@@ -62,8 +65,11 @@ fn recycle_now(r: &SfnnTrainStepRunner, ctx: &Context, batch: &SfnnForwardDevice
         for u in 0..h {
             if !samples.iter().all(|&i|a[i*cols+u]==1.0) { continue; }
             let linear=a[samples[0]*cols+h+u];
-            if (linear==0.0 || linear==1.0) && samples.iter().all(|&i|a[i*cols+h+u]==linear) {
-                chosen.push((k,u,linear,samples.clone()));
+            // `_l1neg`: the negative branch must be constant too (0 or 1).
+            let negative=if branches>2 {a[samples[0]*cols+2*h+u]} else {0.0};
+            if (linear==0.0 || linear==1.0) && samples.iter().all(|&i|a[i*cols+h+u]==linear)
+                && (branches==2 || ((negative==0.0 || negative==1.0) && samples.iter().all(|&i|a[i*cols+2*h+u]==negative))) {
+                chosen.push((k,u,linear,negative,samples.clone()));
             }
         }
     }
@@ -82,7 +88,7 @@ fn recycle_now(r: &SfnnTrainStepRunner, ctx: &Context, batch: &SfnnForwardDevice
     } else { (vec![0.0;l1out*f],vec![0.0;l1out],vec![0.0;l1out*f],vec![0.0;l1out]) };
     let alpha=r.factorizer_alpha.shared;
     let (mut c1,mut cb1,mut c2,mut cb2)=(Vec::new(),Vec::new(),Vec::new(),Vec::new());
-    for (k,u,linear,samples) in &chosen {
+    for (k,u,linear,negative,samples) in &chosen {
         let mass:f64=samples.iter().map(|&i|ew[i] as f64).sum();
         let mut seed=0x9e3779b97f4a7c15u64 ^ ((*k*h+*u) as u64) ^ step;
         let mut row:Vec<f32>=(0..f).map(|_|{
@@ -109,17 +115,19 @@ fn recycle_now(r: &SfnnTrainStepRunner, ctx: &Context, batch: &SfnnForwardDevice
         }
         b1[out]=bias-alpha*sb[*u]; cb1.push((out,bias-alpha*slowb[*u]));
         let base=k*l2out*cols; let bb=k*l2out;
-        fold(&mut w2[base..base+l2out*cols],&mut b2[bb..bb+l2out],l2out,cols,*u,h,*linear);
-        for j in 0..l2out { c2.push((base+j*cols+u,0.0));c2.push((base+j*cols+h+u,0.0)); }
+        let constants=[1.0,*linear,*negative];
+        fold(&mut w2[base..base+l2out*cols],&mut b2[bb..bb+l2out],l2out,cols,*u,h,&constants[..branches]);
+        for j in 0..l2out { for k in 0..branches { c2.push((base+j*cols+k*h+u,0.0)); } }
         eprintln!("  EXPERIMENT recycle step={step} bucket={k} unit={u} active={} constants=1/{linear} new_z_mean=.5 new_z_sd={sd:.6}",samples.len());
     }
     // Reset only changed row/column/bias moments. Keep shared state unchanged;
     // compensated residual slow rows preserve the new effective slow L1 row.
-    for (k,_,_,_) in &chosen { for j in 0..l2out { let i=k*l2out+j; cb2.push((i,b2[i])); } }
+    for (k,_,_,_,_) in &chosen { for j in 0..l2out { let i=k*l2out+j; cb2.push((i,b2[i])); } }
     replace_group(ctx,&r.weights.l1w,&r.optimizer_states.l1w,&w1,&c1)?;
     replace_group(ctx,&r.weights.l1b,&r.optimizer_states.l1b,&b1,&cb1)?;
     replace_group(ctx,&r.weights.l2w,&r.optimizer_states.l2w,&w2,&c2)?;
     replace_group(ctx,&r.weights.l2b,&r.optimizer_states.l2b,&b2,&cb2)?;
+    r.reset_l1x_l1_units(ctx,&chosen.iter().map(|(k,u,..)|k*h+u).collect::<Vec<_>>())?;
     if let Some(qat)=&r.forward_workspace.qat_l1 { qat.refresh.set(true); }
     sfnn_forward_train_device_with_factorizer(ctx,batch,&r.weights,&r.forward_workspace,
         r.factorizer,r.factorizer_alpha,None,
@@ -170,7 +178,7 @@ fn recycle_now(r: &SfnnTrainStepRunner, ctx: &Context, batch: &SfnnForwardDevice
             let mut w=vec![0.2,-0.3,0.4,0.7,-0.2,0.1,0.5,-0.4];let mut b=vec![0.1,-0.2];
             let x=[1.0,0.3,linear,0.6];
             let before:Vec<f32>=(0..2).map(|j|b[j]+(0..4).map(|i|w[j*4+i]*x[i]).sum::<f32>()).collect();
-            fold(&mut w,&mut b,2,4,0,2,linear);
+            fold(&mut w,&mut b,2,4,0,2,&[1.0,linear]);
             let fresh=[0.25,0.3,0.5,0.6];
             for j in 0..2 { let after=b[j]+(0..4).map(|i|w[j*4+i]*fresh[i]).sum::<f32>();assert!((after-before[j]).abs()<1e-6); }
         }

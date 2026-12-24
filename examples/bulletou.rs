@@ -57,6 +57,10 @@ mod progress_train;
 #[path = "bulletou/export_nn16.rs"]
 mod export_nn16;
 
+// (patch) Extra L1 inputs (`_l1decl` etc.) and `_l1neg`.
+#[path = "bulletou/l1x.rs"]
+mod l1x;
+
 #[cfg(feature = "cuda-cpp-backend")]
 #[path = "bulletou/gptq.rs"]
 mod gptq;
@@ -72,7 +76,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "cuda-cpp-backend")]
 use bulletou_lib::value::nnue_save_sfnn1536::{
-    FT_HASH_SFNN, KHASH_SFNN, NETWORK_HASH_SFNN, QA as SFNN_QA, QB as SFNN_QB,
+    FT_HASH_SFNN, KHASH_SFNN, QA as SFNN_QA, QB as SFNN_QB, sfnn_network_hash,
 };
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -689,6 +693,10 @@ struct NnueArch {
     sfnn_l1_group_count: Option<usize>,
     sfnn_l1_common_size: Option<usize>,
     sfnn_l1_shard_size: Option<usize>,
+    /// (patch) Extra L1 inputs, a spec of `value::sfnn_l1x` (0 = none).
+    sfnn_l1x: u32,
+    /// (patch) `_l1neg`: the L2 input also has the negative side of each L1 output.
+    sfnn_l1neg: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -732,6 +740,8 @@ impl NnueArch {
             sfnn_l1_group_count: None,
             sfnn_l1_common_size: None,
             sfnn_l1_shard_size: None,
+            sfnn_l1x: 0,
+            sfnn_l1neg: false,
         }
     }
 
@@ -777,6 +787,9 @@ impl NnueArch {
 
     /// The arch's canonical CLI value.
     fn cli_name(self) -> String {
+        if let Some(name) = self.cli_name_with_l1_suffixes() {
+            return name;
+        }
         if self.cyf_ft8 || self.cyf_mixed {
             let mut regular = self;
             regular.cyf_ft8 = false; regular.cyf_mixed = false;
@@ -999,7 +1012,7 @@ mod sfnn2_reference_train;
 #[cfg(all(test, feature = "cuda-cpp-backend"))]
 #[path = "tests/sfnn2_teacher_reference.rs"]
 mod sfnn2_teacher_reference;
-const SFNN_ARCH_EXPECTED: &str = "SFNN_<feature>_<FT>_<H1>_<H2>[_cN_sMxG][_<hand*>][_<k*>][_<progress*>]";
+const SFNN_ARCH_EXPECTED: &str = "SFNN_<feature>_<FT>_<H1>_<H2>[_cN_sMxG][_<hand*>][_<k*>][_<progress*>][_l1neg][_l1decl][_l1kingpos][_l1hand][_l1progressN][_l1pawnfile|_l1pawnrank]";
 
 impl std::str::FromStr for NnueArch {
     type Err = String;
@@ -1028,6 +1041,7 @@ impl std::str::FromStr for NnueArch {
             let normalized = format!("SFNN_halfkahm2_{}", parts[i..].join("_"));
             let mut arch: NnueArch = normalized.parse()?;
             if arch.l1 % 64 != 0 { return Err("CYF FT width must be a multiple of 64".into()); }
+            l1x::reject(arch, "CYF / FT8").map_err(|err| format!("invalid arch `{s}`: {err}"))?;
             if !matches!(arch.l2 % 8, 0 | 7) {
                 return Err("CYF SFNN H1 must be 8n without shortcut or 8n-1 with shortcut".into());
             }
@@ -1047,6 +1061,9 @@ impl std::str::FromStr for NnueArch {
             .validate_dims(s);
         }
 
+        if let Some(arch) = l1x::parse_arch_suffix(s)? {
+            return Ok(arch);
+        }
         let tokens: Vec<&str> = s.split('_').collect();
         if tokens.len() < 5 {
             return Err(format!(
@@ -1372,6 +1389,7 @@ impl NerfArgs {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        l1x::reject(self.arch, "nerf")?;
         if self.arch.cyf_ft8 || self.arch.cyf_mixed { return Err("nerf does not yet support CYF models".into()); }
         if self.arch.family != NnueArchFamily::Sfnn {
             return Err(format!(
@@ -1953,6 +1971,7 @@ impl QuantizedTestArgs {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        l1x::reject(self.arch, "quantized-test")?;
         if (self.arch.cyf_ft8 || self.arch.cyf_mixed) && self.mode != QuantizedTestMode::CpuExact {
             return Err("CYF quantized-test currently requires --mode cpu-exact".into());
         }
@@ -2019,6 +2038,7 @@ impl QuantizedWeightStatsArgs {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        l1x::reject(self.arch, "quantized-weight-stats")?;
         if self.arch.cyf_ft8 || self.arch.cyf_mixed { return Err("quantized-weight-stats does not yet support CYF models".into()); }
         if self.arch.family != NnueArchFamily::Sfnn {
             return Err(format!(
@@ -2033,6 +2053,7 @@ impl QuantizedWeightStatsArgs {
 #[cfg(feature = "cuda-cpp-backend")]
 impl CompareSfnnQuantizationArgs {
     fn validate(&self) -> Result<(), String> {
+        l1x::reject(self.arch, "compare-sfnn-quantization")?;
         if self.arch.cyf_ft8 || self.arch.cyf_mixed { return Err("compare-sfnn-quantization does not yet support CYF models".into()); }
         if self.arch.family != NnueArchFamily::Sfnn {
             return Err(format!(
@@ -2275,6 +2296,7 @@ impl BucketCountArgs {
 #[cfg(feature = "cuda-cpp-backend")]
 impl AverageSfnnStateArgs {
     fn validate(&self) -> Result<(), String> {
+        l1x::reject(self.arch, "average-sfnn-state")?;
         if self.arch.cyf_ft8 || self.arch.cyf_mixed { return Err("average-sfnn-state does not yet support CYF models".into()); }
         if self.arch.family != NnueArchFamily::Sfnn {
             return Err(format!("--arch {} is not an SFNN architecture", self.arch.cli_name()));
@@ -2606,6 +2628,7 @@ impl QuantizedCalibrateArgs {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        l1x::reject(self.arch, "calibrate-nn-bin")?;
         if self.arch.cyf_ft8 || self.arch.cyf_mixed { return Err("calibrate-nn-bin does not yet support CYF models".into()); }
         match self.fv_scale {
             QuantizedCalibrateFvScale::Fixed(value) => {
@@ -4309,7 +4332,8 @@ fn bulletou_settings_json_value_to_args(
     if let Some(replacement) = replacement {
         return Err(format!("{key} was removed; use {replacement} with the inverse boolean value"));
     }
-    if matches!(flag.as_str(), "--sfnn-ft-factorizer" | "--sfnn-init-ft-shared-zero" | "--save-epoch-end" | "--sfnn-factorized" | "--resume" | "--sfnn-qat") {
+    if matches!(flag.as_str(), "--sfnn-ft-factorizer" | "--sfnn-init-ft-shared-zero" | "--save-epoch-end" | "--sfnn-factorized" | "--resume" | "--sfnn-qat"
+        | "--sfnn-l1x-weight-decay") {
         if let serde_json::Value::Bool(value) = value {
             out.push(flag.into());
             out.push(value.to_string().into());
@@ -5632,6 +5656,11 @@ struct Args {
     #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
     sfnn_init_ft_shared_zero: bool,
 
+    /// (patch) Apply dense_weight_decay to the SFNN l1x extra-input weights, like the L1 weights.
+    /// `--sfnn-l1x-weight-decay false` (JSON: "sfnn_l1x_weight_decay": false) keeps them undecayed.
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    sfnn_l1x_weight_decay: bool,
+
     /// Glorot-uniform L2 scratch weights; default false.
     #[arg(long)]
     sfnn_init_l2_glorot: bool,
@@ -6108,6 +6137,7 @@ impl Args {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        l1x::validate_args(self)?;
         if self.loss.is_some() && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
             return Err("named loss is currently supported only for SFNN2".into());
         }
@@ -6587,9 +6617,9 @@ impl Args {
                 return Err("--sfnn-progress-bin applies to SFNN / LayerStack eval types only".to_string());
             }
             let layerstack = self.effective_layerstack().unwrap_or(LayerStackMode::Kingrank3by3);
-            if layerstack.progress_bucket_count() <= 1 {
+            if layerstack.progress_bucket_count() <= 1 && l1x::l1progress_buckets(self) == 0 {
                 return Err(format!(
-                    "--sfnn-progress-bin requires a progressN architecture; arch {} has no progress bucket axis",
+                    "--sfnn-progress-bin requires a progressN or l1progressN architecture; arch {} uses no progress",
                     self.arch().cli_name()
                 ));
             }
@@ -6954,8 +6984,9 @@ fn effective_sfnn_init_l3_scale(args: &Args) -> f32 {
 
 fn sfnn_l2_l3_weight_init_bounds(args: &Args) -> (f32, f32) {
     let (_, hidden, l2) = args.arch().dims();
+    let l2_in = hidden * if args.arch().sfnn_l1neg() { 3 } else { 2 };
     let b2 = if args.sfnn_init_l2_glorot {
-        (6.0 / (2 * hidden + l2) as f32).sqrt()
+        (6.0 / (l2_in + l2) as f32).sqrt()
     } else { DEFAULT_SFNN_INIT_HALF_WIDTH };
     let b3 = if args.sfnn_init_l3_glorot {
         (6.0 / (l2 + 1) as f32).sqrt()
@@ -7554,7 +7585,7 @@ fn collect_sfnn_nerf_candidates(
     let (ft_size, hidden1, hidden2) = arch.dims();
     let l1_out = hidden1 + 1;
     let fc0_pad_in = nnue_pad32(ft_size);
-    let fc1_real_in = hidden1 * 2;
+    let fc1_real_in = hidden1 * if arch.sfnn_l1neg() { 3 } else { 2 };
     let fc1_pad_in = nnue_pad32(fc1_real_in);
     let fc2_pad_in = nnue_pad32(hidden2);
     let stack_count = layerstack.num_stacks();
@@ -7632,7 +7663,7 @@ fn collect_sfnn_l3b_offsets(bytes: &[u8], arch: NnueArch, layerstack: LayerStack
     let (ft_size, hidden1, hidden2) = arch.dims();
     let l1_out = hidden1 + 1;
     let fc0_pad_in = nnue_pad32(ft_size);
-    let fc1_real_in = hidden1 * 2;
+    let fc1_real_in = hidden1 * if arch.sfnn_l1neg() { 3 } else { 2 };
     let fc1_pad_in = nnue_pad32(fc1_real_in);
     let fc2_pad_in = nnue_pad32(hidden2);
     let stack_count = layerstack.num_stacks();
@@ -7661,9 +7692,10 @@ fn collect_sfnn_l3b_offsets(bytes: &[u8], arch: NnueArch, layerstack: LayerStack
     for stack in 0..stack_count {
         let mut pos = network_base + stack * stack_bytes;
         let hash = read_u32_le(bytes, pos, "SFNN network hash")?;
-        if hash != NETWORK_HASH_SFNN && hash != NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS {
+        let expected = sfnn_network_hash(arch.sfnn_l1neg());
+        if hash != expected && (arch.sfnn_l1neg() || hash != NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS) {
             return Err(format!(
-                "SFNN stack {stack} network hash mismatch: expected 0x{NETWORK_HASH_SFNN:08X} or legacy 0x{NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS:08X}, got 0x{hash:08X}"
+                "SFNN stack {stack} network hash mismatch: expected 0x{expected:08X} or legacy 0x{NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS:08X}, got 0x{hash:08X}"
             ));
         }
         pos += 4; // network hash
@@ -7795,6 +7827,8 @@ struct QuantizedSfnnWeights {
     ft_size: usize,
     l1_hidden: usize,
     l1_skip: bool,
+    /// `_l1neg`: L2 の入力は `[square | linear | negative linear]` (3 × l1_hidden)。
+    l1_neg: bool,
     l2_size: usize,
     num_stacks: usize,
     l1_pad_in: usize,
@@ -7815,6 +7849,10 @@ struct QuantizedSfnnWeights {
 impl QuantizedSfnnWeights {
     fn l1_out(&self) -> usize {
         self.l1_hidden + usize::from(self.l1_skip)
+    }
+
+    fn l2_in(&self) -> usize {
+        self.l1_hidden * if self.l1_neg { 3 } else { 2 }
     }
 }
 
@@ -8351,8 +8389,9 @@ fn parse_quantized_sfnn_nn_bin(
     }
     let num_stacks = layerstack.num_stacks();
     let l1_skip = arch.sfnn_l1_skip();
+    let l1_neg = arch.sfnn_l1neg();
     let l1_out = l1_hidden + usize::from(l1_skip);
-    let l2_in = l1_hidden * 2;
+    let l2_in = l1_hidden * if l1_neg { 3 } else { 2 };
     let l1_pad_in = nnue_pad32(ft_size);
     let l2_pad_in = nnue_pad32(l2_in);
     let l3_pad_in = nnue_pad32(l2_size);
@@ -8396,9 +8435,10 @@ fn parse_quantized_sfnn_nn_bin(
     let mut l3w = Vec::with_capacity(num_stacks * l3_pad_in);
     for stack in 0..num_stacks {
         let hash = read_u32_le(&bytes, pos, "SFNN network hash")?;
-        if hash != NETWORK_HASH_SFNN && (arch.cyf_ft8 || arch.cyf_mixed || hash != NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS) {
+        let expected = sfnn_network_hash(l1_neg);
+        if hash != expected && (arch.cyf_ft8 || arch.cyf_mixed || l1_neg || hash != NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS) {
             return Err(format!(
-                "{}: SFNN stack {stack} network hash mismatch: expected 0x{NETWORK_HASH_SFNN:08X} or legacy 0x{NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS:08X}, got 0x{hash:08X}",
+                "{}: SFNN stack {stack} network hash mismatch: expected 0x{expected:08X} or legacy 0x{NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS:08X}, got 0x{hash:08X}",
                 path.display()
             ));
         }
@@ -8442,6 +8482,7 @@ fn parse_quantized_sfnn_nn_bin(
         ft_size,
         l1_hidden,
         l1_skip,
+        l1_neg,
         l2_size,
         num_stacks,
         l1_pad_in,
@@ -8474,7 +8515,7 @@ impl QuantizedSfnnThreadState {
         Self {
             ft: vec![0; weights.ft_size],
             l1: vec![0; weights.l1_out()],
-            l2_input: vec![0; weights.l1_hidden * 2],
+            l2_input: vec![0; weights.l2_in()],
             l2: vec![0; weights.l2_size],
         }
     }
@@ -8644,6 +8685,11 @@ fn quantized_sfnn_forward_sample(
     for i in 0..weights.l1_hidden {
         state.l2_input[i] = quantized_sfnn_sqr_clipped_relu(state.l1[i], sqrcrelu_round);
         state.l2_input[weights.l1_hidden + i] = quantized_sfnn_clipped_relu(state.l1[i], crelu_round);
+        if weights.l1_neg {
+            // `_l1neg`: 負の側の CReLU (やねうら王の neg_clipped_relu_value と同じ)
+            state.l2_input[2 * weights.l1_hidden + i] =
+                quantized_sfnn_clipped_relu(state.l1[i].saturating_neg(), crelu_round);
+        }
     }
 
     let l2b_base = stack * weights.l2_size;
@@ -8651,7 +8697,7 @@ fn quantized_sfnn_forward_sample(
     for out in 0..weights.l2_size {
         let mut sum = weights.l2b[l2b_base + out];
         let row = l2w_base + out * weights.l2_pad_in;
-        for i in 0..(weights.l1_hidden * 2) {
+        for i in 0..weights.l2_in() {
             sum += i32::from(state.l2_input[i]) * i32::from(weights.l2w[row + i]);
         }
         state.l2[out] = quantized_sfnn_clipped_relu(sum, crelu_round);
@@ -9527,6 +9573,7 @@ fn sfnn_initial_weights_into_readback(
     weights: CudaCppSfnnInitialWeights,
 ) -> bulletou_cuda_cpp::SfnnTrainWeightsReadback {
     bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+        l1x: None,
         batch_norm: weights.batch_norm,
         l1_revival_flags: weights.l1_revival_flags,
         l1_last_reset_epoch: weights.l1_last_reset_epoch,
@@ -10298,7 +10345,7 @@ impl CudaCppSfnnQuantizedValidationCache {
                         inputs: quantized.input_size, ft: quantized.ft_size, hidden: quantized.l1_hidden,
                         l2: quantized.l2_size, stacks: quantized.num_stacks,
                         l1pad: quantized.l1_pad_in, l2pad: quantized.l2_pad_in, l3pad: quantized.l3_pad_in,
-                        skip: quantized.l1_skip, l0w: quantized.l0w, l0b: quantized.l0b,
+                        skip: quantized.l1_skip, neg: quantized.l1_neg, l0w: quantized.l0w, l0b: quantized.l0b,
                         l1w: quantized.l1w, l1b: quantized.l1b, l2w: quantized.l2w, l2b: quantized.l2b,
                         l3w: quantized.l3w, l3b: quantized.l3b,
                     };
@@ -10424,6 +10471,7 @@ fn cuda_cpp_sfnn_quantized_proxy_shape(
             ft_size: shape.ft_size,
             l1_hidden: shape.l1_hidden,
             l1_skip: shape.l1_skip,
+            l1_ext: shape.l1_ext,
             l2_size: shape.l2_size,
             num_stacks: shape.num_stacks,
             l1_group_count: 1,
@@ -10442,6 +10490,7 @@ fn cuda_cpp_sfnn_quantized_proxy_shape(
         ft_size: shape.ft_size,
         l1_hidden: shape.l1_hidden,
         l1_skip: shape.l1_skip,
+        l1_ext: shape.l1_ext,
         l2_size: shape.l2_size,
         num_stacks: shape.num_stacks,
         l1_group_count: 1,
@@ -10641,6 +10690,7 @@ fn cuda_cpp_sfnn_dequantize_proxy_weights(weights: &QuantizedSfnnWeights) -> Res
         ft_size: weights.ft_size,
         l1_hidden: weights.l1_hidden,
         l1_skip: weights.l1_skip,
+        l1_ext: bulletou_cuda_cpp::SfnnL1Ext::neg(weights.l1_neg),
         l2_size: weights.l2_size,
         num_stacks: weights.num_stacks,
         l1_group_count: 1,
@@ -10987,6 +11037,7 @@ fn quantized_sfnn_weights_from_cuda_cpp_readback(
         ft_size: shape.ft_size,
         l1_hidden: shape.l1_hidden,
         l1_skip: shape.has_l1_skip(),
+        l1_neg: shape.l1_ext.l1_neg,
         l2_size: shape.l2_size,
         num_stacks: shape.num_stacks,
         l1_pad_in,
@@ -11697,6 +11748,7 @@ fn worker_args_from_json(request: &serde_json::Value, program: &str) -> Result<A
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn worker_require_sfnn_feature(args: &Args) -> Result<CudaCppSfnnFeatureKind, String> {
+    l1x::reject(args.arch(), "worker")?;
     if args.arch().cyf_ft8 || args.arch().cyf_mixed { return cuda_cpp_sfnn_feature_kind_from_arch(args.arch()); }
     match args.eval_type() {
         EvalType::SfnnHalfka1hm => Ok(CudaCppSfnnFeatureKind::Halfka1hm),
@@ -12445,7 +12497,7 @@ impl WorkerSfnnSession {
             score_drop_abs: (trial_args.score_drop_abs > 0).then_some(trial_args.score_drop_abs),
             teacher_shuffle_buffer_batches,
             teacher_shuffle_seed: trial_args.teacher_shuffle_seed,
-            profile_prepare: false, compact_sparse: false,
+            profile_prepare: false, compact_sparse: false, l1x_spec: 0,
         };
         let teacher_memory_cache = self.teacher_memory_cache_for_trial(
             &trial_args,
@@ -18277,7 +18329,7 @@ fn run_bucket_stats(args: &BucketStatsArgs) -> Result<(), String> {
         score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
         teacher_shuffle_buffer_batches: args.teacher_shuffle_buffer_batches,
         teacher_shuffle_seed: args.teacher_shuffle_seed,
-        profile_prepare: false, compact_sparse: false,
+        profile_prepare: false, compact_sparse: false, l1x_spec: 0,
     };
 
     eprintln!("  bucket-stats: arch={} layerstack={}", args.arch.cli_name(), layerstack.cli_name());
@@ -18511,7 +18563,7 @@ fn run_bucket_count(args: &BucketCountArgs) -> Result<(), String> {
         score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
         teacher_shuffle_buffer_batches: args.teacher_shuffle_buffer_batches,
         teacher_shuffle_seed: args.teacher_shuffle_seed,
-        profile_prepare: false, compact_sparse: false,
+        profile_prepare: false, compact_sparse: false, l1x_spec: 0,
     };
 
     eprintln!("  bucket-count: arch={} layerstack={}", args.arch.cli_name(), layerstack.cli_name());
@@ -18691,7 +18743,7 @@ fn run_cuda_cpp_sfnn_teacher_prepare_benchmark(args: &Args) -> Result<(), String
         score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
         teacher_shuffle_buffer_batches,
         teacher_shuffle_seed: args.teacher_shuffle_seed,
-        profile_prepare: args.cuda_cpp_profile_teacher_prepare, compact_sparse: false,
+        profile_prepare: args.cuda_cpp_profile_teacher_prepare, compact_sparse: false, l1x_spec: 0,
     };
 
     let started = std::time::Instant::now();
@@ -18817,9 +18869,11 @@ fn run_sfnn_ft_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
     runner.build_quantized_proxy(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&proxy).map_err(|e|e.to_string())?;
     let measure=|c:&mut ft_revive::Calibration, stats:&mut SfnnUnitSaturationStats, means:bool| -> std::result::Result<(),String> {
         for chunk in positions.chunks(batch_size) {
-            let fast=build_sfnn_validation_fast_batch(feature_kind,layerstack,chunk,config.hard_progress_params.as_ref())?;
+            let mut fast=build_sfnn_validation_fast_batch(feature_kind,layerstack,chunk,config.hard_progress_params.as_ref())?;
+            l1x::add_validation_bits(&mut fast,config.l1x_spec,chunk,config.hard_progress_params.as_ref())?;
             let batch=SfnnForwardDeviceBatch::from_host(ctx,SfnnForwardHostBatch{stm_indices:&fast.stm,nstm_indices:&fast.nstm,
                 buckets:&fast.buckets,batch_size:fast.layout.batch_size,max_active:fast.layout.max_active}).map_err(|e|e.to_string())?;
+            batch.set_l1x_bits(ctx,fast.l1x_bits.as_deref()).map_err(|e|e.to_string())?;
             let workspace=SfnnForwardWorkspace::new(ctx,SfnnForwardWorkspaceLayout::new(shape,chunk.len())).map_err(|e|e.to_string())?;
             sfnn_forward_device(ctx,&batch,&proxy,&workspace).map_err(|e|e.to_string())?;
             stats.accumulate(ctx,&workspace,&batch.buckets).map_err(|e|e.to_string())?;
@@ -18876,7 +18930,7 @@ fn run_sfnn_l1_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
     let proxy=SfnnForwardDeviceWeights::new_dense(ctx,shape).map_err(|e|e.to_string())?;
     runner.build_quantized_proxy(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&proxy).map_err(|e|e.to_string())?;
     let workspace=SfnnForwardWorkspace::new(ctx,SfnnForwardWorkspaceLayout::new(shape,cfg.batch_size)).map_err(|e|e.to_string())?;
-    let mut calibration=l1_revive::Calibration::new(shape.ft_size,shape.l1_hidden,shape.num_stacks);
+    let mut calibration=l1_revive::Calibration::with_branches(shape.ft_size,shape.l1_hidden,shape.num_stacks,shape.l2_branches());
     eprintln!("  [L1 REVIVE] teacher calibration: 16 batches, min 1024 positions/bucket; contribution < {}%; learning cursor unchanged",
         100.0*args.sfnn_l1_revive_contribution_threshold());
     let measure = |calibration: &mut l1_revive::Calibration| -> std::result::Result<(),String> {
@@ -18886,6 +18940,7 @@ fn run_sfnn_l1_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
             let stm=strip(&fast.stm);let nstm=strip(&fast.nstm);
             let batch=SfnnForwardDeviceBatch::from_host(ctx,SfnnForwardHostBatch {stm_indices:&stm,nstm_indices:&nstm,
                 buckets:&fast.buckets,batch_size:fast.layout.batch_size,max_active:fast.layout.max_active}).map_err(|e|e.to_string())?;
+            batch.set_l1x_bits(ctx,fast.l1x_bits.as_deref()).map_err(|e|e.to_string())?;
             sfnn_forward_device(ctx,&batch,&proxy,&workspace).map_err(|e|e.to_string())?;
             calibration.add_masked(&fast.buckets,&workspace.combined.download(ctx).map_err(|e|e.to_string())?,
                 &workspace.l2_input.download(ctx).map_err(|e|e.to_string())?,Some(&fast.weights)).map_err(|e|e.to_string())
@@ -18894,7 +18949,7 @@ fn run_sfnn_l1_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
     };
     measure(&mut calibration)?;
     calibration.contribution.finish(&proxy.l2w.download(ctx).map_err(|e|e.to_string())?,
-        shape.l2_size, 2, args.sfnn_l1_revive_contribution_threshold()).map_err(|e|e.to_string())?;
+        shape.l2_size, shape.l2_branches(), args.sfnn_l1_revive_contribution_threshold()).map_err(|e|e.to_string())?;
     let candidates=calibration.candidates_for(true,false);
     let mut rows=Vec::new();
     for i in 0..calibration.upper.len() {
@@ -18913,10 +18968,12 @@ fn run_sfnn_l1_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
     }
     let path=&audit.path;
     let ids=runner.revive_l1_selected(ctx,&calibration,upper,zero).map_err(|e|e.to_string())?;
+    // (patch) The extra L1 inputs of the new units also start at 0; the replay below measures the means with them.
+    runner.reset_l1x_l1_units(ctx,&ids).map_err(|e|e.to_string())?;
     if !ids.is_empty() {
         eprintln!("  [L1 REVIVE] mean compensation: replay same 16 teacher batches with new quantized branches; learning cursor unchanged");
         runner.build_quantized_proxy(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&proxy).map_err(|e|e.to_string())?;
-        let mut means=l1_revive::Calibration::new(shape.ft_size,shape.l1_hidden,shape.num_stacks);
+        let mut means=l1_revive::Calibration::with_branches(shape.ft_size,shape.l1_hidden,shape.num_stacks,shape.l2_branches());
         measure(&mut means)?;
         if means.counts!=calibration.counts { return Err("L1 revival replay bucket counts changed".into()); }
         runner.compensate_l1_revival_mean(ctx,&ids,&means).map_err(|e|e.to_string())?;
@@ -18974,6 +19031,7 @@ fn run_sfnn_l2_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
         let stm=strip(&fast.stm);let nstm=strip(&fast.nstm);
         let batch=SfnnForwardDeviceBatch::from_host(ctx,SfnnForwardHostBatch {stm_indices:&stm,nstm_indices:&nstm,
             buckets:&fast.buckets,batch_size:fast.layout.batch_size,max_active:fast.layout.max_active}).map_err(|e|e.to_string())?;
+        batch.set_l1x_bits(ctx,fast.l1x_bits.as_deref()).map_err(|e|e.to_string())?;
         sfnn_forward_device(ctx,&batch,&proxy,&workspace).map_err(|e|e.to_string())?;
         calibration.add_masked(&fast.buckets,&workspace.l2_input.download(ctx).map_err(|e|e.to_string())?,
             &workspace.l2.download(ctx).map_err(|e|e.to_string())?,Some(&fast.weights)).map_err(|e|e.to_string())
@@ -19151,6 +19209,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
     let num_stacks = layerstack.num_stacks();
     let progress_bucket_count = layerstack.progress_bucket_count();
     let progress_enabled = progress_bucket_count > 1;
+    let uses_progress_params = l1x::uses_progress_params(args);
     let device = args.cuda_cpp_device;
 
     if progress_enabled && schedule.production && args.lr_schedule == LrScheduleKind::Plateau {
@@ -19203,9 +19262,10 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
     print_startup_kv_colored("device", format!("{device}: {name}"), ConsoleColor::BoldYellow);
     let auto_resume_state_bin = cuda_cpp_auto_resume_state_bin(args);
     let initial_state = build_sfnn_initial_state_for_cuda_cpp(args, feature_kind)?;
+    let l1x_start = l1x::StartState::new(args, &initial_state, auto_resume_state_bin.as_deref())?;
     let sfnn_progress_train_state = initial_state.progress.clone();
     let sfnn_progress_params = cuda_cpp_sfnn_progress_params_for_state(sfnn_progress_train_state.as_ref())?;
-    let frozen_progress_params = if progress_enabled {
+    let frozen_progress_params = if uses_progress_params {
         Some(
             sfnn_progress_params
                 .clone()
@@ -19448,7 +19508,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
             ConsoleColor::Magenta,
         );
     }
-    if progress_enabled {
+    if uses_progress_params {
         let source = if let Some(path) = args.sfnn_progress_bin.as_deref() {
             format!("progress.bin {}", path.display())
         } else if initial_state.completed_steps > 0 {
@@ -19457,11 +19517,12 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
             "scratch tiny-random".to_string()
         };
         let mode = "hard-bucket fixed";
+        let buckets = l1x::progress_buckets_label(args, progress_bucket_count);
         print_startup_kv_colored(
             "SFNN progress",
             format!(
                 "{mode}: buckets={}, params={} ({source}), export=external f64 progress.bin (no bias; nn.bin has no progress payload)",
-                progress_bucket_count,
+                buckets,
                 format_count(sfnn_progress_parameter_count())
             ),
             ConsoleColor::Magenta,
@@ -19567,6 +19628,13 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
         args.ft_bucket_lr_mult, args.threat_lr_mult));
     print_startup_kv("SFNN weight decay", format!("ft={} virtual_ft={} dense={} factorized={} bias=0",
         args.ft_weight_decay, args.virtual_ft_weight_decay, args.dense_weight_decay, args.factorized_weight_decay));
+    if args.arch().has_sfnn_l1x() {
+        print_startup_kv("SFNN l1x weight decay", if args.sfnn_l1x_weight_decay {
+            format!("on (same as L1: dense={})", args.dense_weight_decay)
+        } else {
+            "off (--sfnn-l1x-weight-decay false)".to_string()
+        });
+    }
     if args.sfnn_ft_fp16 {
         print_startup_kv("SFNN FT precision", format!("FP16 forward weights; FP16 activations={}; scaled FP16 temporary gradients={}; scaled FP16 optimizer moments={}; FP32 master and validation (experimental)", args.sfnn_ft_fp16_act, args.sfnn_ft_fp16_grad, args.sfnn_ft_fp16_moments));
     }
@@ -19635,6 +19703,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
         print_startup_kv("BN affine LR", format!("current LR x {}; gamma/beta only, 0 freezes affine optimizer; independent of running-stat freeze", args.sfnn_bn_affine_lr_multiplier));
     }
     runner.configure_bn_qat_mode(&ctx,args.sfnn_bn_qat,feature_kind.base_input_size(),feature_kind.virtual_rows(),args.sfnn_bn_qat_freeze_stats).map_err(|e|e.to_string())?;
+    l1x_start.enable(&ctx, &mut runner)?;
     let sgd_trace_layers = if std::env::var_os("BULLETOU_SGD_TRACE_LAYERS").is_some() {
         Some((runner.weights.l1w.download(&ctx).map_err(|e| e.to_string())?,
             runner.weights.l1b.download(&ctx).map_err(|e| e.to_string())?,
@@ -19745,7 +19814,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
         score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
         teacher_shuffle_buffer_batches,
         teacher_shuffle_seed: args.teacher_shuffle_seed,
-        profile_prepare: args.cuda_cpp_profile_teacher_prepare, compact_sparse: false,
+        profile_prepare: args.cuda_cpp_profile_teacher_prepare, compact_sparse: false, l1x_spec: args.arch().sfnn_l1x_spec(),
     };
 
     if !schedule.production {
@@ -19819,7 +19888,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                     score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
                     teacher_shuffle_buffer_batches,
                     teacher_shuffle_seed: args.teacher_shuffle_seed,
-                    profile_prepare: args.cuda_cpp_profile_teacher_prepare, compact_sparse: false,
+                    profile_prepare: args.cuda_cpp_profile_teacher_prepare, compact_sparse: false, l1x_spec: args.arch().sfnn_l1x_spec(),
                 };
                 eprintln!(
                     "  cuda-cpp SFNN plateau: epoch={}, superbatch={}, lr {}",
@@ -20440,6 +20509,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
         } else {
             None
         };
+        runner.stage_l1x_bits(fast.l1x_bits).map_err(|e| e.to_string())?;
         if args.sfnn_ft_fp16 { ctx.set_sfnn_ft_fp16(true).map_err(|e| e.to_string())?; }
         if args.sfnn_ft_fp16_grad { ctx.set_sfnn_ft_fp16_grad(true).map_err(|e| e.to_string())?; }
         if args.sfnn_ft_fp16_act { ctx.set_sfnn_ft_fp16_act(true).map_err(|e| e.to_string())?; }
@@ -21616,7 +21686,8 @@ impl CudaCppSfnnResidentValidationCache {
         let mut workspaces = Vec::new();
 
         for positions in cache.positions.chunks(batch_size) {
-            let batch = build_sfnn_validation_fast_batch(feature_kind, layerstack, positions, progress_params)?;
+            let mut batch = build_sfnn_validation_fast_batch(feature_kind, layerstack, positions, progress_params)?;
+            l1x::add_validation_bits(&mut batch, args.arch().sfnn_l1x_spec(), positions, progress_params)?;
             let device_batch = bulletou_cuda_cpp::SfnnForwardDeviceBatch::from_host(
                 ctx,
                 bulletou_cuda_cpp::SfnnForwardHostBatch {
@@ -21628,6 +21699,7 @@ impl CudaCppSfnnResidentValidationCache {
                 },
             )
             .map_err(|e| e.to_string())?;
+            device_batch.set_l1x_bits(ctx, batch.l1x_bits.as_deref()).map_err(|e| e.to_string())?;
             let workspace_index =
                 match workspaces.iter().position(|workspace: &bulletou_cuda_cpp::SfnnForwardWorkspace| {
                     workspace.layout.shape == shape && workspace.layout.batch_size == batch.layout.batch_size
@@ -22008,6 +22080,7 @@ fn write_cuda_cpp_sfnn_numbered_checkpoint(
     let state_started = std::time::Instant::now();
     let (output_dir, name, dir, tmp_dir) = prepare_cuda_cpp_numbered_checkpoint_dir(args, log.epoch, log.superbatch)?;
     let write_result = (|| -> Result<(), String> {
+        l1x::write_sidecar(&tmp_dir, shape, weights)?;
         write_cuda_cpp_sfnn_weights_bin(
             &tmp_dir.join("state.bin"),
             weights,
@@ -23233,6 +23306,7 @@ fn build_nnue_validation_fast_batch(
     }
 
     let batch = FastBatchHost {
+        l1x_bits: None,
         layout: FastBatchLayout { batch_size, max_active, output_size: 1, hand_count_dim: 0 },
         stm,
         nstm,
@@ -23370,6 +23444,7 @@ fn build_sfnn_validation_fast_batch(
     }
 
     let batch = FastBatchHost {
+        l1x_bits: None,
         layout: FastBatchLayout { batch_size, max_active, output_size: 1, hand_count_dim: 0 },
         stm,
         nstm,
@@ -23480,6 +23555,8 @@ struct CudaCppSfnnInitialState {
     completed_steps: usize,
     optimizer_steps: usize,
     l1_suppress_remaining: Option<usize>,
+    /// (patch) Extra L1 inputs the checkpoint was saved with (0 = none or unknown).
+    l1x_spec: u32,
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -23583,12 +23660,11 @@ fn build_sfnn_initial_state_for_cuda_cpp(
         CudaCppSfnnInitialState {
             weights: build_sfnn_initial_weights_for_cuda_cpp(args, feature_kind)?,
             optimizer_states: None,
-            progress: build_cuda_cpp_sfnn_progress_train_state_for_scratch(
-                args.effective_layerstack().unwrap_or(LayerStackMode::Kingrank3by3),
-            )?,
+            progress: build_cuda_cpp_sfnn_progress_train_state_for_scratch(l1x::uses_progress_params(args))?,
             completed_steps: 0,
             optimizer_steps: 0,
             l1_suppress_remaining: None,
+            l1x_spec: 0,
         }
     };
 
@@ -23627,10 +23703,9 @@ fn apply_cuda_cpp_sfnn_progress_bin_override(args: &Args, state: &mut CudaCppSfn
     let Some(path) = args.sfnn_progress_bin.as_deref() else {
         return Ok(());
     };
-    let layerstack = args.effective_layerstack().unwrap_or(LayerStackMode::Kingrank3by3);
-    if layerstack.progress_bucket_count() <= 1 {
+    if !l1x::uses_progress_params(args) {
         return Err(format!(
-            "--sfnn-progress-bin requires a progressN architecture; arch {} has no progress bucket axis",
+            "--sfnn-progress-bin requires a progressN or l1progressN architecture; arch {} uses no progress",
             args.arch().cli_name()
         ));
     }
@@ -23681,9 +23756,9 @@ fn validate_cuda_cpp_variance_records(
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn build_cuda_cpp_sfnn_progress_train_state_for_scratch(
-    layerstack: LayerStackMode,
+    uses_progress_params: bool,
 ) -> Result<Option<CudaCppSfnnProgressTrainState>, String> {
-    if layerstack.progress_bucket_count() <= 1 {
+    if !uses_progress_params {
         return Ok(None);
     }
     CudaCppSfnnProgressTrainState::scratch().map(Some)
@@ -23692,10 +23767,10 @@ fn build_cuda_cpp_sfnn_progress_train_state_for_scratch(
 #[cfg(feature = "cuda-cpp-backend")]
 fn load_cuda_cpp_sfnn_progress_train_state_from_path(
     path: &Path,
-    layerstack: LayerStackMode,
+    uses_progress_params: bool,
     weights_records: &BTreeMap<String, Vec<f32>>,
 ) -> Result<Option<CudaCppSfnnProgressTrainState>, String> {
-    if layerstack.progress_bucket_count() <= 1 {
+    if !uses_progress_params {
         return Ok(None);
     }
 
@@ -23875,6 +23950,7 @@ fn build_sfnn_initial_weights_for_cuda_cpp(
         ft_size,
         l1_hidden,
         l1_skip: args.arch().sfnn_l1_skip(),
+        l1_ext: args.arch().sfnn_l1_ext(),
         l2_size,
         num_stacks,
         l1_group_count: args.arch().sfnn_l1_group_count(),
@@ -24517,6 +24593,7 @@ fn load_cuda_cpp_sfnn_initial_state(
         ft_size,
         l1_hidden,
         l1_skip: args.arch().sfnn_l1_skip(),
+        l1_ext: args.arch().sfnn_l1_ext(),
         l2_size,
         num_stacks: layerstack.num_stacks(),
         l1_group_count: args.arch().sfnn_l1_group_count(),
@@ -24615,7 +24692,7 @@ fn load_cuda_cpp_sfnn_initial_state(
                 args.arch().cli_name()
             )
         })?;
-    let mut progress = load_cuda_cpp_sfnn_progress_train_state_from_path(path, layerstack, &weights_records)?;
+    let mut progress = load_cuda_cpp_sfnn_progress_train_state_from_path(path, l1x::uses_progress_params(args), &weights_records)?;
     let source_has_factorizer = weights.l1fw.is_some() || weights.l1axw.is_some();
     let wants_l1f = effective_sfnn_factorized_l1(args);
     let wants_l1ax = effective_sfnn_axis_factorized_l1(args);
@@ -24888,7 +24965,7 @@ fn load_cuda_cpp_sfnn_initial_state(
         0
     };
 
-    Ok(CudaCppSfnnInitialState { weights, optimizer_states, progress, completed_steps: if transfer { 0 } else { completed_steps }, optimizer_steps, l1_suppress_remaining })
+    Ok(CudaCppSfnnInitialState { weights, optimizer_states, progress, completed_steps: if transfer { 0 } else { completed_steps }, optimizer_steps, l1_suppress_remaining, l1x_spec: l1x::saved_spec(&train) })
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -26967,6 +27044,7 @@ fn write_cuda_cpp_sfnn_direct_outputs(
     std::fs::create_dir_all(dir).map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
     write_build_info_file(dir)
         .map_err(|err| format!("failed to write {}: {err}", dir.join(BUILD_INFO_NAME).display()))?;
+    l1x::write_sidecar(dir, shape, weights)?;
     write_cuda_cpp_sfnn_nn_bin(
         &dir.join("nn.bin"),
         feature_kind,
@@ -27050,6 +27128,8 @@ fn write_cuda_cpp_sfnn_weights_bin(
         ("nnue/weights/l3b", weights.l3b.as_slice()),
     ];
     records.push(("nnue/train/axis_coefficients", axis_coefficients));
+    let l1x_record = l1x::state_record(weights);
+    if let Some(v) = &l1x_record { records.push((l1x::STATE_RECORD, v)); }
     if let Some(gates) = residual_count_gates {
         records.push(("nnue/train/residual_count_gates", gates));
     }
@@ -27483,7 +27563,7 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
         feature_set.display_name(), base_input_size, shape.ft_size, shape.ft_size, shape.num_stacks
     );
     if feature_kind == CudaCppSfnnFeatureKind::Halfka2hmCyfMixed {
-        if nn16_weight_scale.is_some() || shape.ft_size != 1024 || shape.l1_hidden != 15 || !shape.l1_skip || shape.l2_size != 64 || shape.num_stacks != 8 {
+        if nn16_weight_scale.is_some() || shape.l1_ext.l1_neg || shape.ft_size != 1024 || shape.l1_hidden != 15 || !shape.l1_skip || shape.l2_size != 64 || shape.num_stacks != 8 {
             return Err("CYF mixed FT export requires FT=1024, H1=15 with shortcut, H2=64 and 8 stacks".into());
         }
         arch = "SFNN_HALFKAHM2_CYF_THREATFULL_NEE_EK_1024_15_64_PROGRESS8".to_string();
@@ -27497,11 +27577,16 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
             return Err("CYF variant export shape mismatch or unsupported nn16 format".into());
         }
         arch = a.cli_name().to_ascii_uppercase();
+    } else if shape.l1_ext.l1_neg {
+        // (patch) CYF names above already contain `_L1NEG`. The engine checks the network hash.
+        arch.push_str(";L1Neg=1");
     }
     if let Some(qb) = nn16_weight_scale {
         arch.push_str(&format!(";FCWeightBits=16;QB={qb};H1={};Skip={};H2={}",
             shape.l1_hidden, u8::from(shape.l1_skip), shape.l2_size));
     }
+    let l1x = l1x::L1xExport::new(shape, weights, nn16_weight_scale.is_some())?;
+    arch.push_str(&l1x.arch_suffix());
     // Validate before creating the output so an invalid model cannot truncate
     // an existing export.
     let file = std::fs::File::create(path).map_err(|err| format!("failed to create {}: {err}", path.display()))?;
@@ -27546,8 +27631,9 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
         write_sfnn_leb128_i16_chunk(&mut writer, path, "l0w", l0w_for_export, f32::from(SFNN_QA))?;
     }
     for stack in 0..shape.num_stacks {
+        let stack_hash = sfnn_network_hash(shape.l1_ext.l1_neg) ^ l1x.hash_xor();
         writer
-            .write_all(&NETWORK_HASH_SFNN.to_le_bytes())
+            .write_all(&stack_hash.to_le_bytes())
             .map_err(|err| format!("failed to write SFNN nn.bin stack hash {}: {err}", path.display()))?;
 
         let mut l1b_bytes = Vec::with_capacity(l1_out * std::mem::size_of::<i32>());
@@ -27579,6 +27665,8 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
             }
         }
         write_nnue_bin_chunk(&mut writer, path, "sfnn l1w", &l1w_bytes)?;
+
+        write_nnue_bin_chunk(&mut writer, path, "sfnn l1x", &l1x.stack_bytes(stack, fc_weight_scale))?;
 
         let mut l2b_bytes = Vec::with_capacity(shape.l2_size * std::mem::size_of::<i32>());
         for out_col in 0..shape.l2_size {
@@ -28413,6 +28501,7 @@ fn cuda_cpp_sfnn_layer_lr_multipliers(
         l2_l3_center: args.sfnn_l2_l3_center,
         l1_center: args.sfnn_l1_center,
         l1_effective_weight_clip: args.sfnn_l1_effective_weight_clip,
+        l1x_weight_decay: args.sfnn_l1x_weight_decay,
         ft_saturation_penalty: args.sfnn_ft_saturation_penalty,
         ft_saturation_rate: args.sfnn_ft_saturation_rate,
         ft_saturation_patience: args.sfnn_ft_saturation_patience,
@@ -31233,6 +31322,7 @@ mod tests {
             let mut stm = vec![-1; max]; let mut nstm = stm.clone();
             bulletou_lib::game::inputs::fill_halfkahm2_cyf_indices(position, &mut stm, &mut nstm);
             let batch = bulletou_lib::value::FastBatchHost {
+                l1x_bits: None,
                 layout: bulletou_lib::value::FastBatchLayout { batch_size: 1, max_active: max, output_size: 1, hand_count_dim: 0 },
                 stm, nstm, buckets: vec![0], targets: vec![0.0], weights: vec![1.0], hand_count: None, progress: None,
             };
@@ -31257,6 +31347,7 @@ mod tests {
         }
         let expected = bulletou_lib::value::fast_cyf_ft8::ft8_transform(&weights.l0b, &compact, &[0,1,1], &[2]).unwrap();
         let batch = bulletou_lib::value::FastBatchHost {
+            l1x_bits: None,
             layout: bulletou_lib::value::FastBatchLayout { batch_size: 1, max_active: 3, output_size: 1, hand_count_dim: 0 },
             stm: vec![selected[0] as i32, selected[1] as i32, selected[1] as i32],
             nstm: vec![selected[2] as i32, -1, -1], buckets: vec![0], targets: vec![0.0],
@@ -31365,6 +31456,7 @@ mod tests {
         assert!(weights.l0w.iter().all(|&v| v == 0));
         weights.l0b[0] = 16384; weights.l0b[512] = 16384;
         let batch = bulletou_lib::value::FastBatchHost {
+            l1x_bits: None,
             layout: bulletou_lib::value::FastBatchLayout { batch_size: 1, max_active: 1, output_size: 1, hand_count_dim: 0 },
             stm: vec![-1], nstm: vec![-1], buckets: vec![0], targets: vec![0.0],
             weights: vec![1.0], hand_count: None, progress: None,
@@ -31403,6 +31495,7 @@ mod tests {
         for (ft, hidden, skip) in [(64usize, 15usize, true), (1024, 16, true), (64, 16, false), (1024, 15, false)] {
         let arch: NnueArch = format!("SFNN_FT8_halfkahm2_{ft}_{hidden}_64_progress8").parse().unwrap();
         let weights = QuantizedSfnnWeights {
+            l1_neg: false,
             arch_desc: String::new(), feature_kind: CudaCppSfnnFeatureKind::CyfVariant(arch),
             layerstack: arch.layerstack.unwrap(), input_size: 11, ft_size: ft, l1_hidden: hidden,
             l1_skip: skip, l2_size: 64, num_stacks: 8, l1_pad_in: ft, l2_pad_in: 32, l3_pad_in: 64,
@@ -31423,6 +31516,7 @@ mod tests {
         let batch=bulletou_lib::value::FastBatchHost {
             layout: bulletou_lib::value::FastBatchLayout {batch_size:n,max_active:active,output_size:1,hand_count_dim:0},
             stm, nstm, buckets, targets:vec![0.0;n], weights:vec![1.0;n],hand_count:None,progress:None,
+            l1x_bits: None,
         };
         let mut state=QuantizedSfnnThreadState::new(&weights);
         let expected=(0..n).map(|i| quantized_sfnn_forward_sample(&weights,&batch,i,7,QuantizedRoundMode::Floor,
@@ -31432,7 +31526,7 @@ mod tests {
         let gpu=bulletou_cuda_cpp::SfnnFt8ExactWeights {
             inputs:weights.input_size,ft:weights.ft_size,hidden:weights.l1_hidden,l2:weights.l2_size,
             stacks:weights.num_stacks,l1pad:weights.l1_pad_in,l2pad:weights.l2_pad_in,l3pad:weights.l3_pad_in,
-            skip:weights.l1_skip,l0w:weights.l0w,l0b:weights.l0b,l1w:weights.l1w,l1b:weights.l1b,
+            skip:weights.l1_skip,neg:weights.l1_neg,l0w:weights.l0w,l0b:weights.l0b,l1w:weights.l1w,l1b:weights.l1b,
             l2w:weights.l2w,l2b:weights.l2b,l3w:weights.l3w,l3b:weights.l3b,
         };
         let actual=bulletou_cuda_cpp::sfnn_ft8_exact_validation(&ctx,&gpu,&batch.stm,&batch.nstm,&batch.buckets,active,7).unwrap();
@@ -31471,6 +31565,7 @@ mod tests {
         let batch=build_sfnn_validation_fast_batch(kind,arch.layerstack.unwrap(),&positions.positions,Some(&params)).unwrap();
         let inputs=kind.base_input_size(); let ft=1024; let hidden=15; let l2=64; let stacks=arch.layerstack.unwrap().num_stacks();
         let weights=QuantizedSfnnWeights {
+            l1_neg: false,
             arch_desc:String::new(),feature_kind:kind,layerstack:arch.layerstack.unwrap(),input_size:inputs,
             ft_size:ft,l1_hidden:hidden,l1_skip:true,l2_size:l2,num_stacks:stacks,l1_pad_in:ft,l2_pad_in:32,l3_pad_in:64,
             l0w:(0..inputs*ft).map(|i| ((i*7%9) as i16)-4).collect(),
@@ -31485,7 +31580,7 @@ mod tests {
         let mut state=QuantizedSfnnThreadState::new(&weights);
         let expected=(0..batch.layout.batch_size).map(|i| quantized_sfnn_forward_sample(&weights,&batch,i,7,
             QuantizedRoundMode::Floor,QuantizedRoundMode::Floor,QuantizedRoundMode::Floor,&mut state).unwrap().raw).collect::<Vec<_>>();
-        let gpu=bulletou_cuda_cpp::SfnnFt8ExactWeights {inputs,ft,hidden,l2,stacks,l1pad:ft,l2pad:32,l3pad:64,skip:true,
+        let gpu=bulletou_cuda_cpp::SfnnFt8ExactWeights {inputs,ft,hidden,l2,stacks,l1pad:ft,l2pad:32,l3pad:64,skip:true,neg:false,
             l0w:weights.l0w,l0b:weights.l0b,l1w:weights.l1w,l1b:weights.l1b,l2w:weights.l2w,l2b:weights.l2b,
             l3w:weights.l3w,l3b:weights.l3b};
         let ctx=bulletou_cuda_cpp::Context::new(0).unwrap();
@@ -31526,6 +31621,7 @@ mod tests {
             let arch: NnueArch = name.parse().unwrap();
             let kind = cuda_cpp_sfnn_feature_kind_from_arch(arch).unwrap();
             let shape = bulletou_cuda_cpp::SfnnForwardShape {
+                l1_ext: Default::default(),
                 input_size: kind.base_input_size(), ft_size: 64, l1_hidden: 15,
                 l1_skip: true, l2_size: 64, num_stacks: 8, l1_group_count: 1, l1_common_size: 0,
                 l1_shard_size: 0, factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0,
@@ -31536,6 +31632,7 @@ mod tests {
             let parsed = parse_quantized_sfnn_nn_bin(&reference, arch, arch.layerstack.unwrap()).unwrap();
             assert_eq!(parsed.input_size, shape.input_size);
             let w = bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+                l1x: None,
                 l1_revival_flags: 0, l1_last_reset_epoch: None, l1_suppress_until: None,
                 l2_revival_flags: 0, revival_rng: Default::default(), batch_norm: Default::default(),
                 l0w: parsed.l0w.iter().map(|&v| f32::from(v) / 127.0).collect(),
@@ -31570,6 +31667,7 @@ mod tests {
             let arch: NnueArch = name.parse().unwrap();
             let kind = cuda_cpp_sfnn_feature_kind_from_arch(arch).unwrap();
             let shape = bulletou_cuda_cpp::SfnnForwardShape {
+                l1_ext: Default::default(),
                 input_size: kind.base_input_size(), ft_size: 64, l1_hidden: arch.l2,
                 l1_skip: arch.sfnn_l1_skip(), l2_size: 64, num_stacks: 8,
                 l1_group_count: 1, l1_common_size: 0, l1_shard_size: 0,
@@ -31590,6 +31688,7 @@ mod tests {
                 l2fw: None, l2fb: None, l2axw: None, l2axb: None,
                 l3w: vec![0.125; shape.num_stacks * shape.l2_size], l3b: vec![0.25; shape.num_stacks],
                 l3fw: None, l3fb: None, l3axw: None, l3axb: None,
+                l1x: None,
             };
             let dir = std::env::temp_dir().join(format!("bulletou-cyf-skip-{}-{}", std::process::id(), arch.l2));
             std::fs::create_dir(&dir).unwrap();
@@ -31700,7 +31799,7 @@ mod tests {
         let gpu = bulletou_cuda_cpp::SfnnFt8ExactWeights {
             inputs: weights.input_size, ft: weights.ft_size, hidden: weights.l1_hidden, l2: weights.l2_size,
             stacks: weights.num_stacks, l1pad: weights.l1_pad_in, l2pad: weights.l2_pad_in,
-            l3pad: weights.l3_pad_in, skip: weights.l1_skip, l0w: weights.l0w, l0b: weights.l0b,
+            l3pad: weights.l3_pad_in, skip: weights.l1_skip, neg: weights.l1_neg, l0w: weights.l0w, l0b: weights.l0b,
             l1w: weights.l1w, l1b: weights.l1b, l2w: weights.l2w, l2b: weights.l2b,
             l3w: weights.l3w, l3b: weights.l3b,
         };
@@ -31727,6 +31826,7 @@ mod tests {
         use std::io::Read as _;
         let reference = std::env::var_os("BULLETOU_CYF_REFERENCE").expect("BULLETOU_CYF_REFERENCE");
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: bulletou_lib::game::inputs::CYF_INPUTS, ft_size: 1024, l1_hidden: 15,
             l1_skip: true, l2_size: 64, num_stacks: 8, l1_group_count: 1, l1_common_size: 0,
             l1_shard_size: 0, factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0,
@@ -31734,6 +31834,7 @@ mod tests {
             factorizer_king_progress_pair: false, factorizer_hand_progress_pair: false,
         };
         let w = bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+            l1x: None,
             l1_revival_flags: 0, l1_last_reset_epoch: None, l1_suppress_until: None,
             l2_revival_flags: 0, revival_rng: Default::default(), batch_norm: Default::default(),
             l0w: vec![0.0; shape.input_size * shape.ft_size], l0b: vec![0.0; shape.ft_size],
@@ -31764,6 +31865,7 @@ mod tests {
         use std::io::Read as _;
         let reference = std::env::var_os("BULLETOU_CYF_MIXED_REFERENCE").expect("BULLETOU_CYF_MIXED_REFERENCE");
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: bulletou_lib::game::inputs::CYF_INPUTS, ft_size: 1024, l1_hidden: 15,
             l1_skip: true, l2_size: 64, num_stacks: 8, l1_group_count: 1, l1_common_size: 0,
             l1_shard_size: 0, factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0,
@@ -31771,6 +31873,7 @@ mod tests {
             factorizer_king_progress_pair: false, factorizer_hand_progress_pair: false,
         };
         let w = bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+            l1x: None,
             l1_revival_flags: 0, l1_last_reset_epoch: None, l1_suppress_until: None,
             l2_revival_flags: 0, revival_rng: Default::default(), batch_norm: Default::default(),
             l0w: vec![0.0; shape.input_size * shape.ft_size], l0b: vec![0.0; shape.ft_size],
@@ -31807,12 +31910,14 @@ mod tests {
         let l0b = parsed.l0b.iter().map(|&v| f32::from(v) / 127.0).collect();
         drop(parsed);
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 291_321, ft_size: 1024, l1_hidden: 15, l1_skip: true, l2_size: 64,
             num_stacks: 8, l1_group_count: 1, l1_common_size: 0, l1_shard_size: 0,
             factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0, factorizer_progress_axis: false,
             factorizer_king_hand_pair: false, factorizer_king_progress_pair: false, factorizer_hand_progress_pair: false,
         };
         let w = bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+            l1x: None,
             l1_revival_flags: 0, l1_last_reset_epoch: None, l1_suppress_until: None,
             l2_revival_flags: 0, revival_rng: Default::default(), batch_norm: Default::default(),
             l0w, l0b, l1w: vec![0.0; 8 * 16 * 1024], l1b: vec![0.0; 8 * 16],
@@ -34894,6 +34999,7 @@ mod tests {
         ])
         .unwrap();
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 133_578,
             ft_size: 1024,
             l1_hidden: 8,
@@ -36164,6 +36270,7 @@ mod tests {
     #[test]
     fn cuda_cpp_sfnn_factorizer_axis_ids_ignore_progress_axis() {
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 4,
             ft_size: 4,
             l1_hidden: 2,
@@ -36200,6 +36307,7 @@ mod tests {
     #[test]
     fn cuda_cpp_sfnn_factorizer_axis_ids_include_pair_axes() {
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 4,
             ft_size: 4,
             l1_hidden: 2,
@@ -36239,6 +36347,7 @@ mod tests {
     #[test]
     fn cuda_cpp_sfnn_residual_count_gate_rebase_preserves_effective_multiplier() {
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 4,
             ft_size: 4,
             l1_hidden: 2,
@@ -36280,6 +36389,7 @@ mod tests {
     #[test]
     fn cuda_cpp_sfnn_residual_count_gate_rebase_handles_newly_enabled_gate() {
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 4,
             ft_size: 4,
             l1_hidden: 2,
@@ -37614,7 +37724,7 @@ mod tests {
             let mut expected_w=w.l1w.clone(); let mut expected_b=w.l1b.clone();
             fold_cuda_cpp_sfnn_l1_axis_into_stacked_l1(shape,&mut expected_w,&mut expected_b,w.l1axw.as_deref(),w.l1axb.as_deref(),
                 effective_sfnn_factorizer_spec(&axis),effective_sfnn_factorizer_alpha(&axis),None).unwrap();
-            let mut state=CudaCppSfnnInitialState{weights:w,optimizer_states:None,progress:None,completed_steps:123,optimizer_steps:42,l1_suppress_remaining:None};
+            let mut state=CudaCppSfnnInitialState{weights:w,optimizer_states:None,progress:None,completed_steps:123,optimizer_steps:42,l1_suppress_remaining:None,l1x_spec:0};
             switch_loaded_l1_factorizer(&mut state,&axis,&shared).unwrap();
             assert_eq!(state.weights.l1w,expected_w); assert_eq!(state.weights.l1b,expected_b);
             assert!(state.weights.l1axw.is_none());
@@ -38192,7 +38302,7 @@ mod tests {
             buffer_mb: 1, loader_threads: 1, threads: 1, queue_depth: 1,
             lambda: 1.0, scale: 400.0, win_rate_model: false, wrm_target: Default::default(),
             hard_progress_params: None, score_drop_abs: None, teacher_shuffle_buffer_batches: 0,
-            teacher_shuffle_seed: 0, profile_prepare: false, compact_sparse: false,
+            teacher_shuffle_seed: 0, profile_prepare: false, compact_sparse: false, l1x_spec: 0,
         };
         let before = runner.read_weights(&ctx).unwrap();
         let optimizer = runner.read_optimizer_states(&ctx).unwrap();
@@ -38720,6 +38830,7 @@ mod tests {
             .unwrap();
 
             let shape = bulletou_cuda_cpp::SfnnForwardShape {
+                l1_ext: Default::default(),
                 input_size: CudaCppSfnnFeatureKind::Halfka2.training_input_size(),
                 ft_size,
                 l1_hidden,
@@ -38794,6 +38905,7 @@ mod tests {
             args.validate_backend_flags().unwrap();
 
             let shape = bulletou_cuda_cpp::SfnnForwardShape {
+                l1_ext: Default::default(),
                 input_size: feature_kind.training_input_size(),
                 ft_size,
                 l1_hidden: 7,
@@ -38829,6 +38941,7 @@ mod tests {
     fn cuda_cpp_sfnn_common_shard_export_allows_inactive_l1_factorizer() {
         let feature_kind = CudaCppSfnnFeatureKind::Halfka2;
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: feature_kind.training_input_size(),
             ft_size: 4,
             l1_hidden: 1,
@@ -38850,6 +38963,7 @@ mod tests {
         assert_eq!(cuda_cpp_sfnn_dense_l1w_len_for_shape(shape).unwrap(), 32);
 
         let weights = bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+            l1x: None,
             l1_revival_flags: 0,
             l1_last_reset_epoch: Some(0),
             l1_suppress_until: Some(0),
@@ -38963,6 +39077,7 @@ mod tests {
             args.validate_backend_flags().unwrap();
 
             let shape = bulletou_cuda_cpp::SfnnForwardShape {
+                l1_ext: Default::default(),
                 input_size: CudaCppSfnnFeatureKind::Ka2.training_input_size(),
                 ft_size,
                 l1_hidden: l1_out - 1,
@@ -39123,6 +39238,7 @@ mod tests {
         }
 
         let weights = bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+            l1x: None,
             l1_revival_flags: 3,
             l1_last_reset_epoch: Some(0),
             l1_suppress_until: Some(26),
@@ -39245,6 +39361,7 @@ mod tests {
     #[test]
     fn cuda_cpp_sfnn_loads_ranger_optimizer_state_records() {
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 4,
             ft_size: 2,
             l1_hidden: 1,
@@ -39433,6 +39550,7 @@ mod tests {
     #[test]
     fn cuda_cpp_sfnn_validation_l1f_fold_adds_shared_l1_to_each_stack() {
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 4,
             ft_size: 3,
             l1_hidden: 1,
@@ -39480,6 +39598,7 @@ mod tests {
     #[test]
     fn cuda_cpp_sfnn_validation_l1f_fold_applies_shared_alpha() {
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 2,
             ft_size: 2,
             l1_hidden: 1,
@@ -39511,6 +39630,7 @@ mod tests {
     #[test]
     fn cuda_cpp_sfnn_validation_l2_l3_fold_adds_shared_terms_to_each_stack() {
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 4,
             ft_size: 3,
             l1_hidden: 2,
@@ -39568,6 +39688,7 @@ mod tests {
     #[test]
     fn cuda_cpp_sfnn_validation_l3_axis_fold_adds_selected_king_axes() {
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 4,
             ft_size: 2,
             l1_hidden: 1,
@@ -39617,6 +39738,7 @@ mod tests {
     #[test]
     fn cuda_cpp_sfnn_validation_l3_axis_fold_applies_axis_alpha() {
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 4,
             ft_size: 2,
             l1_hidden: 1,
@@ -39680,6 +39802,7 @@ mod tests {
         }
 
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 4,
             ft_size: 2,
             l1_hidden: 1,
@@ -39833,6 +39956,7 @@ mod tests {
         let saved=Args::try_parse_from(expand_settings_file_args(raw).unwrap()).unwrap();
         std::fs::write(dir.join(RESUME_CONFIG_NAME),resume_signature(&saved)).unwrap();
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 2, ft_size: 2, l1_hidden: 1, l1_skip: false, l2_size: 1,
             num_stacks: 9, l1_group_count: 1, l1_common_size: 0, l1_shard_size: 0,
             factorizer_king_axis_dim: 3, factorizer_hand_axis_dim: 0,
@@ -39893,6 +40017,7 @@ mod tests {
         }
 
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 4,
             ft_size: 2,
             l1_hidden: 1,
@@ -40006,6 +40131,7 @@ mod tests {
         }
 
         let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            l1_ext: Default::default(),
             input_size: 4,
             ft_size: 2,
             l1_hidden: 1,
@@ -43547,7 +43673,7 @@ mod tests {
         let layerstack = LayerStackMode::Kingrank3by3;
         let bytes = fake_sfnn_nn_bin(arch, layerstack.num_stacks());
         let base = sfnn_network_base_offset(&bytes).unwrap();
-        assert_eq!(read_u32_le(&bytes, base, "network").unwrap(), NETWORK_HASH_SFNN);
+        assert_eq!(read_u32_le(&bytes, base, "network").unwrap(), sfnn_network_hash(false));
 
         let offsets = collect_sfnn_l3b_offsets(&bytes, arch, layerstack).unwrap();
         assert_eq!(offsets.len(), layerstack.num_stacks());

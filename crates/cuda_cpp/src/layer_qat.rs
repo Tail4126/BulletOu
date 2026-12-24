@@ -113,7 +113,7 @@ pub(crate) mod tests {
         const WIDTH: usize = 1024;
         const BATCH: usize = 1024;
         let ctx = Context::new(0).unwrap();
-        let shape = SfnnForwardShape { input_size: BASE + VR, ft_size: WIDTH, l1_hidden: 15,
+        let shape = SfnnForwardShape { l1_ext: Default::default(), input_size: BASE + VR, ft_size: WIDTH, l1_hidden: 15,
             l1_skip: true, l2_size: 64, num_stacks: 8, l1_group_count: 1, l1_common_size: 0,
             l1_shard_size: 0, factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0,
             factorizer_progress_axis: false, factorizer_king_hand_pair: false,
@@ -155,7 +155,7 @@ pub(crate) mod tests {
         const WIDTH: usize = 1024;
         const BATCH: usize = 1024;
         let ctx = Context::new(0).unwrap();
-        let shape = SfnnForwardShape { input_size: BASE + VR, ft_size: WIDTH, l1_hidden: 15,
+        let shape = SfnnForwardShape { l1_ext: Default::default(), input_size: BASE + VR, ft_size: WIDTH, l1_hidden: 15,
             l1_skip: true, l2_size: 64, num_stacks: 8, l1_group_count: 1, l1_common_size: 0,
             l1_shard_size: 0, factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0,
             factorizer_progress_axis: false, factorizer_king_hand_pair: false,
@@ -473,7 +473,7 @@ pub(crate) mod tests {
     fn dense_qat_pair_and_compact_match_integer_reference() {
         let ctx=Context::new(0).unwrap();
         for compact in [false,true] {
-            let shape=SfnnForwardShape { input_size:4,ft_size:if compact {192}else{8},l1_hidden:3,l1_skip:true,
+            let shape=SfnnForwardShape { l1_ext: Default::default(), input_size:4,ft_size:if compact {192}else{8},l1_hidden:3,l1_skip:true,
                 l2_size:4,num_stacks:648,l1_group_count:if compact {2}else{1},
                 l1_common_size:if compact {64}else{0},l1_shard_size:if compact {64}else{0},
                 factorizer_king_axis_dim:9,factorizer_hand_axis_dim:0,factorizer_progress_axis:true,

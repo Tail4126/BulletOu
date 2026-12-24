@@ -57,6 +57,8 @@ impl Contribution {
 pub struct Calibration {
     pub input: usize,
     pub width: usize,
+    /// L2 input branches per L1 unit: 2 = [square, normal], 3 = [square, normal, negative] (`_l1neg`).
+    pub branches: usize,
     pub counts: Vec<usize>,
     pub upper: Vec<usize>,
     pub lower: Vec<usize>,
@@ -69,10 +71,14 @@ pub struct Calibration {
 
 impl Calibration {
     pub fn new(input: usize, width: usize, groups: usize) -> Self {
-        Self { input, width, counts: vec![0; groups], upper: vec![0; groups*width],
+        Self::with_branches(input, width, groups, 2)
+    }
+    /// `branches` = `SfnnForwardShape::l2_branches()` (3 for `_l1neg`).
+    pub fn with_branches(input: usize, width: usize, groups: usize, branches: usize) -> Self {
+        Self { input, width, branches, counts: vec![0; groups], upper: vec![0; groups*width],
             lower: vec![0; groups*width], upper_threshold: 0.99, zero_threshold: 0.99,
-            sums: vec![0.0; groups*input], branch_sums: vec![0.0; groups*2*width],
-            contribution:Contribution::new(2*width,groups) }
+            sums: vec![0.0; groups*input], branch_sums: vec![0.0; groups*branches*width],
+            contribution:Contribution::new(branches*width,groups) }
     }
     pub fn set_thresholds(&mut self, upper: f64, zero: f64) -> Result<()> {
         if [upper,zero].iter().any(|v| !v.is_finite() || *v<=0.0 || *v>1.0) {
@@ -89,13 +95,14 @@ impl Calibration {
         let n=self.counts[i/self.width];
         enabled && n>=1024 && self.lower[i] as f64/n as f64>=self.zero_threshold
     }
-    /// x is the combined FT input; y is [squared branches, normal branches].
+    /// x is the combined FT input; y is [squared branches, normal branches(, negative branches)].
     pub fn add(&mut self, buckets: &[i32], x: &[f32], y: &[f32]) -> Result<()> {
         self.add_masked(buckets,x,y,None)
     }
     pub fn add_masked(&mut self, buckets: &[i32], x: &[f32], y: &[f32], weights: Option<&[f32]>) -> Result<()> {
         expect_len("L1 revival inputs", buckets.len()*self.input, x.len())?;
-        expect_len("L1 revival branches", buckets.len()*2*self.width, y.len())?;
+        let row_width=self.branches*self.width;
+        expect_len("L1 revival branches", buckets.len()*row_width, y.len())?;
         if let Some(w)=weights {
             expect_len("L1 revival sample weights",buckets.len(),w.len())?;
             if w.iter().any(|v|!v.is_finite() || *v<0.0) {
@@ -110,15 +117,19 @@ impl Calibration {
             if weights.is_some_and(|w|w[row]==0.0) { continue; }
             let b=bucket as usize;
             self.counts[b]+=1;
-            self.contribution.add(b,&y[row*2*self.width..(row+1)*2*self.width]);
+            let y_row=&y[row*row_width..(row+1)*row_width];
+            self.contribution.add(b,y_row);
             for j in 0..self.input { self.sums[b*self.input+j]+=x[row*self.input+j] as f64; }
             for u in 0..self.width {
-                let square=y[row*2*self.width+u];
-                let normal=y[row*2*self.width+self.width+u];
-                self.branch_sums[(b*2)*self.width+u]+=square as f64;
-                self.branch_sums[(b*2+1)*self.width+u]+=normal as f64;
-                self.upper[b*self.width+u]+=usize::from(square>=1.0 && normal>=1.0);
-                self.lower[b*self.width+u]+=usize::from(square<=0.0 && normal<=0.0);
+                for k in 0..self.branches {
+                    self.branch_sums[(b*self.branches+k)*self.width+u]+=y_row[k*self.width+u] as f64;
+                }
+                let square=y_row[u];
+                let normal=y_row[self.width+u];
+                // `_l1neg`: saturation on the negative side is also a constant unit.
+                let negative=if self.branches>2 {y_row[2*self.width+u]} else {0.0};
+                self.upper[b*self.width+u]+=usize::from(square>=1.0 && (normal>=1.0 || negative>=1.0));
+                self.lower[b*self.width+u]+=usize::from(square<=0.0 && normal<=0.0 && negative<=0.0);
             }
         }
         Ok(())
@@ -151,7 +162,7 @@ impl SfnnTrainStepRunner {
             return Err(CudaCppError::message("L1 revival requires non-BN L1 (none/shared/axis/pair), no residual count gates or legacy L2/L3 factorizers, and no pending gradients"));
         }
         let s=self.shape;
-        if c.input!=s.ft_size || c.width!=s.l1_hidden || c.counts.len()!=s.num_stacks
+        if c.input!=s.ft_size || c.width!=s.l1_hidden || c.branches!=s.l2_branches() || c.counts.len()!=s.num_stacks
             || c.counts.iter().sum::<usize>()==0 {
             return Err(CudaCppError::message("empty or incompatible L1 calibration"));
         }
@@ -192,8 +203,8 @@ impl SfnnTrainStepRunner {
             // before training or saving. Treat Lookahead independently.
             for j in 0..s.l2_size {
                 let row=bucket*s.l2_size+j;
-                for col in [u,s.l1_hidden+u] {
-                    let constant=(c.branch_sums[bucket*2*s.l1_hidden+col]/c.counts[bucket] as f64) as f32;
+                for col in (0..c.branches).map(|k|k*s.l1_hidden+u) {
+                    let constant=(c.branch_sums[bucket*c.branches*s.l1_hidden+col]/c.counts[bucket] as f64) as f32;
                     let i=row*s.l2_in()+col;
                     b2[row]+=constant*w2[i];
                     obs.slow_params[row]+=constant*os.slow_params[i];
@@ -228,7 +239,7 @@ impl SfnnTrainStepRunner {
     pub fn compensate_l1_revival_mean(&mut self, ctx:&Context, ids:&[usize], c:&Calibration) -> Result<()> {
         if ids.is_empty() { return Ok(()); }
         let s=self.shape;
-        if c.width!=s.l1_hidden || c.counts.len()!=s.num_stacks
+        if c.width!=s.l1_hidden || c.branches!=s.l2_branches() || c.counts.len()!=s.num_stacks
             || ids.iter().any(|&i|i>=s.num_stacks*s.l1_hidden || c.counts[i/s.l1_hidden]==0) {
             return Err(CudaCppError::message("invalid L1 revival mean calibration"));
         }
@@ -238,8 +249,8 @@ impl SfnnTrainStepRunner {
         let mut slow_b=self.optimizer_states.l2b.slow_params.download(ctx)?;
         for &id in ids {
             let bucket=id/s.l1_hidden; let u=id%s.l1_hidden;
-            for col in [u,s.l1_hidden+u] {
-                let mean=(c.branch_sums[bucket*2*s.l1_hidden+col]/c.counts[bucket] as f64) as f32;
+            for col in (0..c.branches).map(|k|k*s.l1_hidden+u) {
+                let mean=(c.branch_sums[bucket*c.branches*s.l1_hidden+col]/c.counts[bucket] as f64) as f32;
                 for j in 0..s.l2_size {
                     let row=bucket*s.l2_size+j;
                     b[row]-=w[row*s.l2_in()+col]*mean;
@@ -440,6 +451,18 @@ mod tests {
             assert!(trained.l2w.chunks_exact(4).any(|row|row[0]!=0.0 || row[2]!=0.0));
             assert!(trained.l1w[..4].iter().zip(&new.l1w[..4]).any(|(a,b)|a!=b));
         }}
+    }
+    #[test]
+    fn l1neg_calibration_tracks_three_branches() {
+        // y = [square | normal | negative] for 2 units; unit 0 saturates on the negative side.
+        let mut c=Calibration::with_branches(1,2,1,3);
+        for _ in 0..1024 { c.add(&[0],&[0.0],&[1.0,0.25,0.0,0.5,1.0,0.0]).unwrap(); }
+        assert_eq!(c.upper,vec![1024,0]);
+        assert_eq!(c.lower,vec![0,0]);
+        assert_eq!(c.branch_sums[2*2],1024.0); // negative branch of unit 0
+        assert!(c.add(&[0],&[0.0],&[0.0;4]).is_err());
+        c.contribution.finish(&[1.0;6],1,3,0.01).unwrap();
+        assert_eq!(c.contribution.utility.len(),2);
     }
     #[test]
     fn both_branches_and_coverage_required() {

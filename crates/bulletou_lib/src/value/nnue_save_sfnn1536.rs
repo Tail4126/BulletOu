@@ -61,6 +61,14 @@ pub const NNUE_VERSION: u32 = 0x7AF32F16;
 pub const FT_HASH_SFNN: u32 = 0x5F134AB8;
 /// やねうら王 SFNN の Network 固定 hash (`sfnnwop-1536.h:54`)。
 pub const NETWORK_HASH_SFNN: u32 = 0x6333718A;
+/// `_l1neg` (L2 の入力に負の側の CReLU も足す) の各 LayerStack の network hash に xor する値
+/// (やねうら王 `sfnn_network.h` の `kSfnnL1NegHashXor`)。
+pub const NETWORK_HASH_SFNN_L1NEG_XOR: u32 = 0x7E6A1D35;
+
+/// SFNN の各 LayerStack の network hash (l1x の xor は含まない)。
+pub fn sfnn_network_hash(l1neg: bool) -> u32 {
+    NETWORK_HASH_SFNN ^ if l1neg { NETWORK_HASH_SFNN_L1NEG_XOR } else { 0 }
+}
 /// やねうら王 SFNN の wide kHashValue (`evaluate_nnue.h:25`)。warning のみで参照。
 pub const KHASH_SFNN: u32 = 0x3C203B32;
 /// LEB128 圧縮ブロック先頭の magic (`nnue_common.h:65`)。null terminator は含まない。
