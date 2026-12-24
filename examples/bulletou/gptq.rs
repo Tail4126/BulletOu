@@ -83,6 +83,7 @@ fn validate_automatic(args:&Args, checkpoint:&Path, epoch:usize, superbatch:usiz
 }
 
 pub(super) fn run(args: &ExportArgs) -> Result<(), String> {
+    l1x::reject(args.arch, "export-gptq")?;
     if args.epoch == 0 || args.calibration_positions == 0 || args.min_bucket_positions == 0
         || !args.damping.is_finite() || args.damping <= 0.0 { return Err("invalid epoch, calibration size, bucket minimum or damping".into()); }
     if args.output.exists() { return Err("output already exists; choose a new file".into()); }

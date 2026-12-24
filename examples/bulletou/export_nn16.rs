@@ -43,6 +43,7 @@ pub(super) fn validate_quantization(name: &str, values: &[f32], scale: f32, min:
 }
 
 pub(super) fn run(args: &ExportNn16Args) -> Result<(), String> {
+    l1x::reject(args.arch, "export-nn16")?;
     if args.arch.cyf_ft8 { return Err("export-nn16 does not support CYF FT8 models".into()); }
     validate_scale(args.weight_scale)?;
     let feature = cuda_cpp_sfnn_feature_kind_from_arch(args.arch)?;
@@ -66,6 +67,7 @@ pub(super) fn run(args: &ExportNn16Args) -> Result<(), String> {
         ft_size,
         l1_hidden,
         l1_skip: args.arch.sfnn_l1_skip(),
+        l1_ext: args.arch.sfnn_l1_ext(),
         l2_size,
         num_stacks: stack.num_stacks(),
         l1_group_count: args.arch.sfnn_l1_group_count(),
@@ -217,13 +219,15 @@ fn read_weights(path: &Path, arch: NnueArch, layerstack: LayerStackMode) -> Resu
     let (ft_size, l1_hidden, l2_size) = arch.dims();
     let num_stacks = layerstack.num_stacks();
     let l1_skip = arch.sfnn_l1_skip();
+    let l1_neg = arch.sfnn_l1neg();
     let expected_desc = format!(
-        "ModelType=SFNNWithoutPsqt;Features={}[{}->{}x2],Network=SFNN-{}{{LayerStack={}}};FCWeightBits=16;QB={};H1={};Skip={};H2={}",
+        "ModelType=SFNNWithoutPsqt;Features={}[{}->{}x2],Network=SFNN-{}{{LayerStack={}}}{};FCWeightBits=16;QB={};H1={};Skip={};H2={}",
         feature_kind.feature_set().display_name(),
         input_size,
         ft_size,
         ft_size,
         num_stacks,
+        if l1_neg { ";L1Neg=1" } else { "" },
         qb,
         l1_hidden,
         u8::from(l1_skip),
@@ -234,7 +238,7 @@ fn read_weights(path: &Path, arch: NnueArch, layerstack: LayerStackMode) -> Resu
     }
     let l1_out = l1_hidden + usize::from(l1_skip);
     let l1_pad_in = nnue_pad32(ft_size);
-    let l2_pad_in = nnue_pad32(l1_hidden * 2);
+    let l2_pad_in = nnue_pad32(l1_hidden * if l1_neg { 3 } else { 2 });
     let l3_pad_in = nnue_pad32(l2_size);
     let (l0b, pos) = read_sfnn_leb128_i16_chunk(&bytes, end + 8, ft_size, "FT bias")?;
     let (l0w, mut pos) = read_sfnn_leb128_i16_chunk(&bytes, pos, input_size * ft_size, "FT weights")?;
@@ -245,7 +249,7 @@ fn read_weights(path: &Path, arch: NnueArch, layerstack: LayerStackMode) -> Resu
     let mut l2w = Vec::new();
     let mut l3w = Vec::new();
     for _ in 0..num_stacks {
-        if read_u32_le(&bytes, pos, "network hash")? != NETWORK_HASH_SFNN {
+        if read_u32_le(&bytes, pos, "network hash")? != sfnn_network_hash(l1_neg) {
             return Err("nn16 network hash mismatch".into());
         }
         pos += 4;
@@ -282,6 +286,7 @@ fn read_weights(path: &Path, arch: NnueArch, layerstack: LayerStackMode) -> Resu
             ft_size,
             l1_hidden,
             l1_skip,
+            l1_neg,
             l2_size,
             num_stacks,
             l1_pad_in,
@@ -327,10 +332,13 @@ fn forward_tail(w: &Nn16Weights, ft: &[u8], stack: usize, args: &QuantizedTestAr
             *sum += i64::from(x) * i64::from(w.l1w[row + i]);
         }
     }
-    let mut input = vec![0u8; m.l1_hidden * 2];
+    let mut input = vec![0u8; m.l2_in()];
     for i in 0..m.l1_hidden {
         input[i] = sqrcrelu(l1[i], shift, args.quant_sqrcrelu_round);
         input[m.l1_hidden + i] = crelu(l1[i], shift, args.quant_crelu_round);
+        if m.l1_neg {
+            input[2 * m.l1_hidden + i] = crelu(-l1[i], shift, args.quant_crelu_round);
+        }
     }
     let mut output = i64::from(m.l3b[stack]);
     for out in 0..m.l2_size {
@@ -516,6 +524,7 @@ mod tests {
         ])
         .unwrap();
         let batch = bulletou_lib::value::FastBatchHost {
+            l1x_bits: None,
             layout: bulletou_lib::value::FastBatchLayout {
                 batch_size: 1,
                 max_active: 1,

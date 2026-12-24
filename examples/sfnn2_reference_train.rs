@@ -800,7 +800,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         win_rate_model: !matches!(loss_config, ReferenceLoss::Legacy),
         wrm_target: match loss_config { ReferenceLoss::Legacy => Default::default(), ReferenceLoss::Bce { target, .. } => target, ReferenceLoss::Stockfish2026 => stockfish_teacher_target() },
         hard_progress_params: progress, score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs), teacher_shuffle_buffer_batches: 0,
-        teacher_shuffle_seed: identity_args.seed, profile_prepare: false, compact_sparse: packed_layout.is_some(),
+        teacher_shuffle_seed: identity_args.seed, profile_prepare: false, compact_sparse: packed_layout.is_some(), l1x_spec: 0,
     };
     let model_active = arch.feature().max_active();
     let ctx = Context::new(identity_args.device).map_err(|e| e.to_string())?;
@@ -1216,7 +1216,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
         teacher_shuffle_buffer_batches: 0,
         teacher_shuffle_seed: args.seed,
-        profile_prepare: false, compact_sparse: false,
+        profile_prepare: false, compact_sparse: false, l1x_spec: 0,
     };
     let ctx = Context::new(args.device).map_err(|e| e.to_string())?;
     let mut runner: Option<sfnn2_runner::Runner> = None;
@@ -1997,7 +1997,8 @@ fn build_packed_validation_batch(
         nstm.truncate(positions.len() * compact_active);
     }
     let batch = FastBatchHost { layout: FastBatchLayout { batch_size: positions.len(), max_active: compact_active, output_size: 1, hand_count_dim: 0 },
-        stm, nstm, buckets, targets: vec![0.0; positions.len()], weights: vec![1.0; positions.len()], hand_count: None, progress: None };
+        stm, nstm, buckets, targets: vec![0.0; positions.len()], weights: vec![1.0; positions.len()], hand_count: None, progress: None,
+        l1x_bits: None }; // (パッチ) l1x の入力は SFNN だけ (SFNNv20 にはない)
     batch.validate()?;
     Ok(batch)
 }
@@ -2817,7 +2818,7 @@ mod tests {
             lambda: 1.0, scale: 400.0, win_rate_model: false, wrm_target: Default::default(),
             hard_progress_params: Some(read_sfnn_progress_params_from_progress_bin(&progress).unwrap()),
             score_drop_abs: Some(32000), teacher_shuffle_buffer_batches: 0,
-            teacher_shuffle_seed: 1, profile_prepare: false, compact_sparse: false,
+            teacher_shuffle_seed: 1, profile_prepare: false, compact_sparse: false, l1x_spec: 0,
         };
         let mut seen = 0;
         for_each_cuda_cpp_sfnn_teacher_batch(ReferenceArch::Halfka.feature(), &config, 1, |sample| {

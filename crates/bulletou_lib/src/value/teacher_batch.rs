@@ -173,6 +173,8 @@ pub struct SfnnTeacherBatchConfig<'a> {
     pub profile_prepare: bool,
     /// Compact CYF sparse rows, with a full-width fallback on overflow.
     pub compact_sparse: bool,
+    /// (patch) Extra L1 inputs to compute for each position (`value::sfnn_l1x`; 0 = none).
+    pub l1x_spec: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1743,6 +1745,7 @@ fn prepare_halfkp_direct_fast_batch(
     let max_active = HALFKP_MAX_ACTIVE_FEATURES;
     let sparse_len = batch_size * max_active;
     let mut batch = FastBatchHost {
+        l1x_bits: None,
         layout: FastBatchLayout { batch_size, max_active, output_size: 1, hand_count_dim: 0 },
         stm: vec![-1; sparse_len],
         nstm: vec![-1; sparse_len],
@@ -1837,6 +1840,7 @@ fn prepare_kp_direct_fast_batch(
     let max_active = KP_MAX_ACTIVE;
     let sparse_len = batch_size * max_active;
     let mut batch = FastBatchHost {
+        l1x_bits: None,
         layout: FastBatchLayout { batch_size, max_active, output_size: 1, hand_count_dim: 0 },
         stm: vec![-1; sparse_len],
         nstm: vec![-1; sparse_len],
@@ -3056,6 +3060,7 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
     let hard_progress_params = config.hard_progress_params.as_ref();
     let collect_progress_features = progress_enabled && hard_progress_params.is_none();
     let mut batch = FastBatchHost {
+        l1x_bits: None,
         layout: FastBatchLayout { batch_size, max_active, output_size: 1, hand_count_dim: 0 },
         stm,
         nstm,
@@ -3079,6 +3084,15 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
     let rscale = 1.0 / config.scale;
     let layerstack_bucket = config.layerstack_bucket;
     let wrm_score_table = config.win_rate_model.then(|| win_rate_model_score_table(config.wrm_target));
+    // (patch) Bits of the extra L1 inputs (`value::sfnn_l1x`). Without them the array still has one
+    // word per position, because the parallel chunks below are zipped together.
+    let l1x_spec = config.l1x_spec;
+    let l1x_words = super::sfnn_l1x::sfnn_l1x_words(l1x_spec).max(1);
+    assert!(
+        super::sfnn_l1x::sfnn_l1x_progress_buckets(l1x_spec) == 0 || hard_progress_params.is_some(),
+        "SFNN l1progressN requires fixed progress params"
+    );
+    let mut l1x_bits = vec![0i32; l1x_words * batch_size];
     let zero_records = AtomicUsize::new(0);
     let overflow = AtomicUsize::new(0);
     let largest_row = AtomicUsize::new(0);
@@ -3090,6 +3104,7 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                       buckets_chunk: &mut [i32],
                       targets_chunk: &mut [f32],
                       weights_chunk: &mut [f32],
+                      l1x_chunk: &mut [i32],
                       mut progress_base_chunk: Option<&mut [i32]>,
                       mut progress_active_chunk: Option<&mut [i32]>| {
         let mut progress_indices = Vec::<usize>::with_capacity(SHOGI_SFNN_PROGRESS_MAX_ACTIVE);
@@ -3107,6 +3122,10 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                 continue;
             }
             let board = pos.decode();
+            if l1x_spec != 0 {
+                let out = &mut l1x_chunk[l1x_words * i..l1x_words * (i + 1)];
+                super::sfnn_l1x::sfnn_l1x_write_bits(&board, l1x_spec, hard_progress_params, out);
+            }
             let sparse_offset = max_active * i;
             let (stm_count, nstm_count) = fill_features(
                 &board,
@@ -3209,8 +3228,9 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                 .zip(batch.buckets.par_chunks_mut(chunk_size))
                 .zip(batch.targets.par_chunks_mut(chunk_size))
                 .zip(batch.weights.par_chunks_mut(chunk_size))
+                .zip(l1x_bits.par_chunks_mut(l1x_words * chunk_size))
                 .for_each(
-                    |(((((data_chunk, stm_chunk), nstm_chunk), buckets_chunk), targets_chunk), weights_chunk)| {
+                    |((((((data_chunk, stm_chunk), nstm_chunk), buckets_chunk), targets_chunk), weights_chunk), l1x_chunk)| {
                         let (chunk_index, data_chunk) = data_chunk;
                         fill_chunk(
                             chunk_index,
@@ -3220,6 +3240,7 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                             buckets_chunk,
                             targets_chunk,
                             weights_chunk,
+                            l1x_chunk,
                             None,
                             None,
                         );
@@ -3244,13 +3265,17 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                 .zip(batch.weights.par_chunks_mut(chunk_size))
                 .zip(progress.base_buckets.par_chunks_mut(chunk_size))
                 .zip(progress.active_indices.par_chunks_mut(progress_chunk_size))
+                .zip(l1x_bits.par_chunks_mut(l1x_words * chunk_size))
                 .for_each(
                     |(
                         (
-                            (((((data_chunk, stm_chunk), nstm_chunk), buckets_chunk), targets_chunk), weights_chunk),
-                            progress_base_chunk,
+                            (
+                                (((((data_chunk, stm_chunk), nstm_chunk), buckets_chunk), targets_chunk), weights_chunk),
+                                progress_base_chunk,
+                            ),
+                            progress_active_chunk,
                         ),
-                        progress_active_chunk,
+                        l1x_chunk,
                     )| {
                         let (chunk_index, data_chunk) = data_chunk;
                         fill_chunk(
@@ -3261,6 +3286,7 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                             buckets_chunk,
                             targets_chunk,
                             weights_chunk,
+                            l1x_chunk,
                             Some(progress_base_chunk),
                             Some(progress_active_chunk),
                         );
@@ -3288,6 +3314,7 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                     &mut batch.buckets[start..end],
                     &mut batch.targets[start..end],
                     &mut batch.weights[start..end],
+                    &mut l1x_bits[l1x_words * start..l1x_words * end],
                     Some(progress_base),
                     Some(progress_active),
                 );
@@ -3300,6 +3327,7 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                     &mut batch.buckets[start..end],
                     &mut batch.targets[start..end],
                     &mut batch.weights[start..end],
+                    &mut l1x_bits[l1x_words * start..l1x_words * end],
                     None,
                     None,
                 );
@@ -3339,6 +3367,7 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
             batch.layout.max_active = stride;
         }
     }
+    batch.l1x_bits = (l1x_spec != 0).then_some(l1x_bits);
     let skipped = zero_records.load(Ordering::Relaxed);
     if skipped != 0 {
         eprintln!("  WARN: ignored {skipped} all-zero teacher records in this batch (zero loss weight; source positions retained)");
@@ -3472,7 +3501,7 @@ mod tests {
             let batch = FastBatchHost { layout: crate::value::fast_batch::FastBatchLayout {
                 batch_size: 1, max_active: n, output_size: 1, hand_count_dim: 0 },
                 stm: first.clone(), nstm: second.clone(), buckets: vec![0], targets: vec![0.5],
-                weights: vec![1.0], hand_count: None, progress: None };
+                weights: vec![1.0], hand_count: None, progress: None, l1x_bits: None };
             let packed = maybe_pack_sparse24(&batch, &rx, &tx, Some(&pool)).unwrap();
             for (bytes, expected) in [packed.slices().0, packed.slices().1].into_iter().zip([first, second]) {
                 for (i, &value) in expected.iter().enumerate() {
@@ -3715,7 +3744,7 @@ mod tests {
             score_drop_abs: Some(32_000),
             teacher_shuffle_buffer_batches: 0,
             teacher_shuffle_seed: 0,
-            profile_prepare: false, compact_sparse: false,
+            profile_prepare: false, compact_sparse: false, l1x_spec: 0,
         }
     }
 

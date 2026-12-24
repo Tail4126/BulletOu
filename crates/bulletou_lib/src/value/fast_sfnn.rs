@@ -21,6 +21,8 @@ pub struct SfnnForwardShape {
     pub ft_size: usize,
     pub l1_hidden: usize,
     pub l1_skip: bool,
+    /// `_l1neg`: L2 の入力に、L1 の出力の負の側の CReLU も足す (`[square | linear | negative]` の 3 × H1)。
+    pub l1_neg: bool,
     pub l2_size: usize,
     pub num_stacks: usize,
     pub l1_group_count: usize,
@@ -31,6 +33,7 @@ pub const SFNN_HALFKA2_1024_7_64_K3K3: SfnnForwardShape = SfnnForwardShape {
     ft_size: 1024,
     l1_hidden: 7,
     l1_skip: true,
+    l1_neg: false,
     l2_size: 64,
     num_stacks: 9,
     l1_group_count: 1,
@@ -48,7 +51,7 @@ impl SfnnForwardShape {
     }
 
     pub fn l2_in(self) -> usize {
-        self.l1_hidden * 2
+        self.l1_hidden * if self.l1_neg { 3 } else { 2 }
     }
 
     pub fn pairwise_size(self) -> usize {
@@ -385,7 +388,7 @@ impl<'a> SfnnForwardWeights<'a> {
             affine_sfnn_l1(self.l1w, self.l1b, combined, shape, stack, l1);
 
             let l1_skip = if shape.has_l1_skip() { l1[shape.l1_hidden] } else { 0.0 };
-            fill_l2_input(l1, shape.l1_hidden, &mut trace.l2_input[l2_input_start..l2_input_end]);
+            fill_l2_input(l1, shape.l1_hidden, shape.l1_neg, &mut trace.l2_input[l2_input_start..l2_input_end]);
 
             let l2_input = &trace.l2_input[l2_input_start..l2_input_end];
             let l2 = &mut trace.l2[l2_start..l2_end];
@@ -526,12 +529,16 @@ fn pairwise_mul_scaled(input: &[f32], out: &mut [f32]) {
     }
 }
 
-fn fill_l2_input(l1: &[f32], l1_hidden: usize, out: &mut [f32]) {
-    debug_assert_eq!(out.len(), l1_hidden * 2);
+/// L2 の入力: `[square | linear]`、`_l1neg` なら `[square | linear | negative linear]`。
+fn fill_l2_input(l1: &[f32], l1_hidden: usize, l1_neg: bool, out: &mut [f32]) {
+    debug_assert_eq!(out.len(), l1_hidden * if l1_neg { 3 } else { 2 });
     const SCALE: f32 = 127.0 / 128.0;
     for row in 0..l1_hidden {
         out[row] = (l1[row].abs() * l1[row].abs() * SCALE).clamp(0.0, 1.0);
         out[l1_hidden + row] = l1[row].clamp(0.0, 1.0);
+        if l1_neg {
+            out[2 * l1_hidden + row] = (-l1[row]).clamp(0.0, 1.0);
+        }
     }
 }
 
@@ -558,6 +565,7 @@ mod tests {
     #[test]
     fn workspace_layout_counts_forward_activations() {
         let shape = SfnnForwardShape {
+            l1_neg: false,
             input_size: 4,
             ft_size: 6,
             l1_hidden: 2,
@@ -586,6 +594,19 @@ mod tests {
         let outputs = weights.forward_batch(&batch).unwrap();
 
         assert_close_slice("outputs", &outputs, &[0.06307903, 0.04701126]);
+    }
+
+    #[test]
+    fn l1neg_adds_negative_clipped_relu_branch() {
+        let mut out = vec![0.0; 9];
+        fill_l2_input(&[-0.5, 0.25, -2.0], 3, true, &mut out);
+        let sq = |x: f32| (x * x * 127.0 / 128.0).clamp(0.0, 1.0);
+        assert_eq!(out, vec![sq(-0.5), sq(0.25), 1.0, 0.0, 0.25, 0.0, 0.5, 0.0, 1.0]);
+        let mut plain = vec![0.0; 6];
+        fill_l2_input(&[-0.5, 0.25, -2.0], 3, false, &mut plain);
+        assert_eq!(plain[..], out[..6]);
+        let shape = SfnnForwardShape { l1_neg: true, ..tiny_shape() };
+        assert_eq!(shape.l2_in(), 3 * shape.l1_hidden);
     }
 
     #[test]
@@ -681,6 +702,7 @@ mod tests {
     #[test]
     fn shape_validation_requires_even_ft_size() {
         let shape = SfnnForwardShape {
+            l1_neg: false,
             input_size: 4,
             ft_size: 3,
             l1_hidden: 2,
@@ -697,6 +719,7 @@ mod tests {
 
     fn tiny_shape() -> SfnnForwardShape {
         SfnnForwardShape {
+            l1_neg: false,
             input_size: 4,
             ft_size: 4,
             l1_hidden: 2,
@@ -710,6 +733,7 @@ mod tests {
     fn tiny_batch() -> FastBatchHost {
         let layout = FastBatchLayout { batch_size: 2, max_active: 3, output_size: 1, hand_count_dim: 0 };
         FastBatchHost {
+            l1x_bits: None,
             layout,
             stm: vec![0, 1, -1, 3, -1, -1],
             nstm: vec![2, -1, -1, 0, 2, -1],
